@@ -1,0 +1,283 @@
+// Copyright (C) 2026 Toit contributors. All rights reserved.
+// Use of this source code is governed by an MIT-style license that can be
+// found in the LICENSE file.
+
+import esp32.dvp
+import gpio
+import gpio.pwm
+import i2c
+
+import .ov2640
+import .pins
+import .sensor
+
+/**
+A captured camera frame delivered by $Camera.capture.
+
+When leased inside $Camera.capture, $bytes points directly into the underlying
+DMA frame buffer without copying and becomes empty (length `0`) once the block
+returns.
+*/
+class Frame:
+  bytes/ByteArray
+  width/int
+  height/int
+  format/int
+  timestamp-us/int
+
+  constructor .bytes .width .height .format .timestamp-us:
+
+/**
+High-level parallel DVP ESP32 camera controller.
+
+Manages power sequencing (`pwdn` / `reset`), `XCLK` generation via `gpio.pwm`,
+SCCB initialization via `i2c.Bus`, $Sensor configuration, and DMA frame
+capture via `esp32.dvp.Port`.
+*/
+class Camera:
+  pins_/PinConfig
+  frame-size_/FrameSize := ?
+  format_/int := ?
+  jpeg-quality_/int := ?
+  fb-count_/int := ?
+  grab-latest_/bool := ?
+
+  pwdn-pin_/gpio.Pin? := null
+  reset-pin_/gpio.Pin? := null
+  flash-pin_/gpio.Pin? := null
+  xclk-pwm_/pwm.Pwm? := null
+  xclk-channel_/pwm.PwmChannel? := null
+  i2c-bus_/i2c.Bus? := null
+  owns-i2c_/bool := false
+  i2c-device_/i2c.Device? := null
+  sensor_/Sensor? := null
+  dvp_/dvp.Port? := null
+
+  running_/bool := false
+  needs-warmup_/bool := true
+  closed_/bool := false
+
+  constructor
+      --pins/PinConfig
+      --frame-size/FrameSize=FRAMESIZE-VGA
+      --format/int=PIXEL-FORMAT-JPEG
+      --jpeg-quality/int=12
+      --fb-count/int=2
+      --buffer-size/int?=null
+      --xclk-hz/int=20_000_000
+      --grab-latest/bool=true
+      --i2c-bus/i2c.Bus?=null
+      --sensor/Sensor?=null:
+    pins_ = pins
+    frame-size_ = frame-size
+    format_ = format
+    jpeg-quality_ = jpeg-quality
+    fb-count_ = fb-count
+    grab-latest_ = grab-latest
+
+    initialized := false
+    try:
+      if pins.pwdn != null:
+        pwdn-pin_ = gpio.Pin pins.pwdn --output
+        pwdn-pin_.set 1
+        sleep --ms=10
+        pwdn-pin_.set 0
+        sleep --ms=10
+
+      if pins.reset != null:
+        reset-pin_ = gpio.Pin pins.reset --output
+        reset-pin_.set 0
+        sleep --ms=10
+        reset-pin_.set 1
+        sleep --ms=10
+
+      if pins.flash-led != null:
+        flash-pin_ = gpio.Pin pins.flash-led --output
+        flash-pin_.set 0
+
+      if pins.xclk != null:
+        xclk-pwm_ = pwm.Pwm --frequency=xclk-hz
+        xclk-channel_ = xclk-pwm_.start pins.xclk --duty-factor=0.5
+
+      sleep --ms=10
+
+      if sensor != null:
+        sensor_ = sensor
+      else:
+        if i2c-bus != null:
+          i2c-bus_ = i2c-bus
+          owns-i2c_ = false
+        else:
+          i2c-bus_ = i2c.Bus --sda=pins.siod --scl=pins.sioc --frequency=100_000
+          owns-i2c_ = true
+        i2c-device_ = i2c-bus_.device Ov2640.I2C-ADDRESS --disable-ack-check=true
+        sensor_ = Ov2640 i2c-device_
+
+      sensor_.init
+      sensor_.configure --frame-size=frame-size --format=format --jpeg-quality=jpeg-quality
+
+      dvp_ = create-dvp-port_ frame-size format jpeg-quality fb-count buffer-size grab-latest
+      initialized = true
+    finally:
+      if not initialized:
+        close
+
+  create-dvp-port_
+      frame-size/FrameSize
+      format/int
+      jpeg-quality/int
+      fb-count/int
+      buffer-size/int?
+      grab-latest/bool -> dvp.Port:
+    effective-size := buffer-size or (frame-size.default-buffer-size format --jpeg-quality=jpeg-quality)
+    return dvp.Port
+        --data=pins_.data
+        --pclk=pins_.pclk
+        --vsync=pins_.vsync
+        --href=pins_.href
+        --buffer-size=effective-size
+        --buffer-count=fb-count
+        --jpeg=(format == PIXEL-FORMAT-JPEG)
+        --grab-latest=grab-latest
+        --pclk-invert=sensor_.pclk-invert
+        --vsync-invert=sensor_.vsync-invert
+        --href-invert=sensor_.href-invert
+        --byte-swap=(sensor_.byte-swap format)
+        --byte-stride=(sensor_.byte-stride format)
+
+  /** Underlying $Sensor driver instance. */
+  sensor -> Sensor:
+    if closed_: throw "CLOSED"
+    return sensor_
+
+  /** Current configured $FrameSize. */
+  frame-size -> FrameSize:
+    return frame-size_
+
+  /** Current configured `PIXEL-FORMAT-*`. */
+  format -> int:
+    return format_
+
+  /** Cumulative dropped frames reported by the underlying DVP engine. */
+  dropped-frames -> int:
+    if closed_ or not dvp_: return 0
+    return dvp_.dropped-frames
+
+  /** Starts DVP frame acquisition. */
+  start -> none:
+    if closed_: throw "CLOSED"
+    if running_: return
+    dvp_.start
+    running_ = true
+    needs-warmup_ = true
+
+  /** Stops DVP frame acquisition and frees transient internal DMA buffers. */
+  stop -> none:
+    if closed_ or not running_: return
+    dvp_.stop
+    running_ = false
+
+  /**
+  Leases the next captured $Frame cleanly to $block without copying the frame
+    payload.
+
+  Callers must NOT escape `frame` or `frame.bytes` beyond the dynamic extent of
+    $block; `frame.bytes` is neutered to length `0` when $block exits.
+  */
+  capture [block] -> any:
+    if closed_: throw "CLOSED"
+    if not running_: throw "NOT_STARTED"
+    if needs-warmup_:
+      sensor_.warmup-frames.repeat:
+        dvp_.read-frame: | _ _ | null
+      needs-warmup_ = false
+    return dvp_.read-frame: | bytes timestamp-us |
+      block.call (Frame bytes frame-size_.width frame-size_.height format_ timestamp-us)
+
+  /**
+  Captures and returns a standalone heap-owned `ByteArray` copy of a single
+    frame.
+
+  If streaming is already started, copies the next frame from the live stream.
+    If stopped, transiently starts DVP, discards sensor warm-up frames, copies
+    the frame, and stops DVP again so internal DMA RAM is released while idle.
+  */
+  take-picture -> ByteArray:
+    if closed_: throw "CLOSED"
+    if running_:
+      return capture: | frame/Frame | frame.bytes.copy
+    start
+    try:
+      return capture: | frame/Frame | frame.bytes.copy
+    finally:
+      stop
+
+  /**
+  Reconfigures resolution, format, or buffer layout cleanly while pausing DVP.
+  */
+  reconfigure
+      --frame-size/FrameSize=frame-size_
+      --format/int=format_
+      --jpeg-quality/int=jpeg-quality_
+      --buffer-size/int?=null
+      --fb-count/int?=null
+      --grab-latest/bool?=null -> none:
+    if closed_: throw "CLOSED"
+    was-running := running_
+    if dvp_:
+      dvp_.close
+      dvp_ = null
+    running_ = false
+
+    new-fb-count := fb-count or fb-count_
+    new-grab-latest := (grab-latest != null) ? grab-latest : grab-latest_
+
+    sensor_.configure --frame-size=frame-size --format=format --jpeg-quality=jpeg-quality
+    dvp_ = create-dvp-port_ frame-size format jpeg-quality new-fb-count buffer-size new-grab-latest
+    frame-size_ = frame-size
+    format_ = format
+    jpeg-quality_ = jpeg-quality
+    fb-count_ = new-fb-count
+    grab-latest_ = new-grab-latest
+    needs-warmup_ = true
+
+    if was-running:
+      start
+
+  /** Sets the optional onboard flash LED GPIO level (`0` or `1`). */
+  set-flash-led enable/bool -> none:
+    if closed_: throw "CLOSED"
+    if not flash-pin_: throw "UNSUPPORTED"
+    flash-pin_.set (enable ? 1 : 0)
+
+  /** Closes the camera and releases all owned GPIOs, PWM channels, I2C, and DVP. */
+  close -> none:
+    if closed_: return
+    critical-do --no-respect-deadline:
+      if closed_: return
+      closed_ = true
+      running_ = false
+      if dvp_:
+        dvp_.close
+        dvp_ = null
+      if i2c-device_:
+        i2c-device_.close
+        i2c-device_ = null
+      if i2c-bus_ and owns-i2c_:
+        i2c-bus_.close
+        i2c-bus_ = null
+      if xclk-channel_:
+        xclk-channel_.close
+        xclk-channel_ = null
+      if xclk-pwm_:
+        xclk-pwm_.close
+        xclk-pwm_ = null
+      if flash-pin_:
+        flash-pin_.close
+        flash-pin_ = null
+      if reset-pin_:
+        reset-pin_.close
+        reset-pin_ = null
+      if pwdn-pin_:
+        pwdn-pin_.close
+        pwdn-pin_ = null

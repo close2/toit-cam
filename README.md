@@ -18,7 +18,7 @@ Toit's stdlib `esp32.dvp`, `gpio.pwm`, `i2c`, and `serial.Registers`.
     full `STOP`-separated I2C read transactions and bank register caching, with
     16-bit register address support).
   - `src/sensor.toit` — `FrameSize`, `PIXEL-FORMAT-*`, and `Sensor` interface.
-  - `src/ov2640.toit` & `src/ov2640_regs.toit` — OV2640 driver using
+  - `src/ov2640.toit` & `src/ov2640-regs.toit` — OV2640 driver using
     flash-resident `#[...]` register tables.
   - `src/camera.toit` — `Camera` & `Frame` managing `pwdn`/`reset`, 20 MHz
     `pwm.Pwm` XCLK, `i2c.Bus` ownership, warm-up discard, zero-copy `capture`,
@@ -37,7 +37,7 @@ main:
       --frame-size=FRAMESIZE-VGA
       --format=PIXEL-FORMAT-JPEG
       --jpeg-quality=12
-      --fb-count=1
+      --buffer-count=1
   try:
     jpeg := camera.take-picture
     print "Captured $jpeg.size bytes"
@@ -60,7 +60,7 @@ main:
       --pins=PinConfig.XIAO-ESP32S3
       --frame-size=FRAMESIZE-SVGA
       --format=PIXEL-FORMAT-JPEG
-      --fb-count=2
+      --buffer-count=2
       --grab-latest=true
   camera.start
   try:
@@ -89,15 +89,16 @@ main:
 Run the host unit tests against the Toit SDK:
 
 ```bash
-toit run --project-root . tests/sccb_test.toit
-toit run --project-root . tests/ov2640_test.toit
-toit run --project-root . tests/pins_test.toit
+toit run --project-root tests tests/sccb-test.toit
+toit run --project-root tests tests/ov2640-test.toit
+toit run --project-root tests tests/pins-test.toit
+toit run --project-root tests tests/camera-test.toit
 ```
 
 Compile the hardware examples:
 
 ```bash
-toit compile --snapshot -O2 --project-root . -o /tmp/colorbar.snapshot examples/colorbar_self_test.toit
-toit compile --snapshot -O2 --project-root . -o /tmp/snapshot.snapshot examples/snapshot.toit
-toit compile --snapshot -O2 --project-root . -o /tmp/mjpeg.snapshot examples/mjpeg_server.toit
+toit compile --snapshot -O2 --project-root examples -o /tmp/colorbar.snapshot examples/colorbar-self-test.toit
+toit compile --snapshot -O2 --project-root examples -o /tmp/snapshot.snapshot examples/snapshot.toit
+toit compile --snapshot -O2 --project-root examples -o /tmp/mjpeg.snapshot examples/mjpeg-server.toit
 ```

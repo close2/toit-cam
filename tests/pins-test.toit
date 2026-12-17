@@ -1,17 +1,24 @@
 // Copyright (C) 2026 Toit contributors. All rights reserved.
 // Use of this source code is governed by a Zero-Clause BSD license that can be
-// found in the LICENSE file.
+// found in the TESTS_LICENSE file.
 
 import expect show *
 
-import ..src.pins show PinConfig
-import ..src.sensor show *
+import esp32-cam.pins show PinConfig
+import esp32-cam.sensor show *
 
 main:
   test-presets
   test-validation
+  test-immutability
   test-frame-sizes
-  print "pins_test passed."
+  print "pins-test passed."
+
+test-immutability -> none:
+  raw-data := [1, 2, 3, 4, 5, 6, 7, 8]
+  cfg := PinConfig --data=raw-data --pclk=9 --vsync=10 --href=11 --siod=12 --sioc=13
+  raw-data[0] = 42
+  expect-equals 1 cfg.data[0]
 
 test-presets -> none:
   presets := [

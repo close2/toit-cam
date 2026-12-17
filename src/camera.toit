@@ -6,24 +6,26 @@ import esp32.dvp
 import gpio
 import gpio.pwm
 import i2c
+import monitor
 
 import .ov2640
 import .pins
 import .sensor
 
 /**
-A captured camera frame delivered by $Camera.capture.
+An immutable captured camera frame delivered by $Camera.capture.
 
 When leased inside $Camera.capture, $bytes points directly into the underlying
 DMA frame buffer without copying and becomes empty (length `0`) once the block
-returns.
+returns. Do not retain references to $bytes or slices thereof after the block
+exits.
 */
 class Frame:
-  bytes/ByteArray
-  width/int
-  height/int
-  format/int
-  timestamp-us/int
+  bytes/ByteArray ::= ?
+  width/int ::= ?
+  height/int ::= ?
+  format/int ::= ?
+  timestamp-us/int ::= ?
 
   constructor .bytes .width .height .format .timestamp-us:
 
@@ -39,9 +41,11 @@ class Camera:
   frame-size_/FrameSize := ?
   format_/int := ?
   jpeg-quality_/int := ?
-  fb-count_/int := ?
+  buffer-count_/int := ?
+  custom-buffer-size_/int? := null
   grab-latest_/bool := ?
 
+  op-mutex_/monitor.Mutex ::= monitor.Mutex
   pwdn-pin_/gpio.Pin? := null
   reset-pin_/gpio.Pin? := null
   flash-pin_/gpio.Pin? := null
@@ -57,22 +61,34 @@ class Camera:
   needs-warmup_/bool := true
   closed_/bool := false
 
+  /**
+  Initializes the camera hardware, configures the image sensor, and allocates
+    DMA frame buffers.
+
+  Throws `"INVALID_ARGUMENT"` for out-of-range settings before reserving any
+    GPIO, PWM, or DVP hardware resources. Registers a VM finalizer so $close is
+    invoked automatically if the instance is garbage collected.
+  */
   constructor
       --pins/PinConfig
       --frame-size/FrameSize=FRAMESIZE-VGA
       --format/int=PIXEL-FORMAT-JPEG
       --jpeg-quality/int=12
-      --fb-count/int=2
+      --buffer-count/int=2
       --buffer-size/int?=null
-      --xclk-hz/int=20_000_000
+      --xclk-frequency/int=20_000_000
       --grab-latest/bool=true
       --i2c-bus/i2c.Bus?=null
       --sensor/Sensor?=null:
     pins_ = pins
+    if xclk-frequency <= 0: throw "INVALID_ARGUMENT"
+    validate-params_ frame-size format jpeg-quality buffer-count buffer-size
+
     frame-size_ = frame-size
     format_ = format
     jpeg-quality_ = jpeg-quality
-    fb-count_ = fb-count
+    buffer-count_ = buffer-count
+    custom-buffer-size_ = buffer-size
     grab-latest_ = grab-latest
 
     initialized := false
@@ -96,7 +112,7 @@ class Camera:
         flash-pin_.set 0
 
       if pins.xclk != null:
-        xclk-pwm_ = pwm.Pwm --frequency=xclk-hz
+        xclk-pwm_ = pwm.Pwm --frequency=xclk-frequency
         xclk-channel_ = xclk-pwm_.start pins.xclk --duty-factor=0.5
 
       sleep --ms=10
@@ -116,17 +132,38 @@ class Camera:
       sensor_.init
       sensor_.configure --frame-size=frame-size --format=format --jpeg-quality=jpeg-quality
 
-      dvp_ = create-dvp-port_ frame-size format jpeg-quality fb-count buffer-size grab-latest
+      dvp_ = create-dvp-port_ frame-size format jpeg-quality buffer-count buffer-size grab-latest
+      add-finalizer this:: close
       initialized = true
     finally:
       if not initialized:
         close
 
+  static validate-params_
+      frame-size/FrameSize
+      format/int
+      jpeg-quality/int
+      buffer-count/int
+      buffer-size/int? -> none:
+    if not (PIXEL-FORMAT-JPEG <= format <= PIXEL-FORMAT-GRAYSCALE):
+      throw "INVALID_ARGUMENT"
+    if not (0 <= jpeg-quality <= 63):
+      throw "INVALID_ARGUMENT"
+    if not (1 <= buffer-count <= 3):
+      throw "INVALID_ARGUMENT"
+    if buffer-size != null and buffer-size < 16:
+      throw "INVALID_ARGUMENT"
+    if (frame-size.width & 3) != 0 or (frame-size.height & 3) != 0:
+      throw "INVALID_ARGUMENT"
+
+  static same-frame-size_ a/FrameSize b/FrameSize -> bool:
+    return a.width == b.width and a.height == b.height and a.aspect-ratio == b.aspect-ratio
+
   create-dvp-port_
       frame-size/FrameSize
       format/int
       jpeg-quality/int
-      fb-count/int
+      buffer-count/int
       buffer-size/int?
       grab-latest/bool -> dvp.Port:
     effective-size := buffer-size or (frame-size.default-buffer-size format --jpeg-quality=jpeg-quality)
@@ -136,7 +173,7 @@ class Camera:
         --vsync=pins_.vsync
         --href=pins_.href
         --buffer-size=effective-size
-        --buffer-count=fb-count
+        --buffer-count=buffer-count
         --jpeg=(format == PIXEL-FORMAT-JPEG)
         --grab-latest=grab-latest
         --pclk-invert=sensor_.pclk-invert
@@ -160,11 +197,16 @@ class Camera:
 
   /** Cumulative dropped frames reported by the underlying DVP engine. */
   dropped-frames -> int:
-    if closed_ or not dvp_: return 0
+    if closed_: throw "CLOSED"
+    if not dvp_: return 0
     return dvp_.dropped-frames
 
   /** Starts DVP frame acquisition. */
   start -> none:
+    op-mutex_.do:
+      start-locked_
+
+  start-locked_ -> none:
     if closed_: throw "CLOSED"
     if running_: return
     dvp_.start
@@ -173,7 +215,12 @@ class Camera:
 
   /** Stops DVP frame acquisition and frees transient internal DMA buffers. */
   stop -> none:
-    if closed_ or not running_: return
+    op-mutex_.do:
+      stop-locked_
+
+  stop-locked_ -> none:
+    if closed_: throw "CLOSED"
+    if not running_: return
     dvp_.stop
     running_ = false
 
@@ -183,10 +230,17 @@ class Camera:
 
   Callers must NOT escape `frame` or `frame.bytes` beyond the dynamic extent of
     $block; `frame.bytes` is neutered to length `0` when $block exits.
+  Throws `"INVALID_STATE"` if $start has not been called or $stop interrupts the
+    wait, and `"CLOSED"` if $close has been called.
   */
   capture [block] -> any:
+    op-mutex_.do:
+      return capture-locked_ block
+    unreachable
+
+  capture-locked_ [block] -> any:
     if closed_: throw "CLOSED"
-    if not running_: throw "NOT_STARTED"
+    if not running_ or not dvp_: throw "INVALID_STATE"
     if needs-warmup_:
       sensor_.warmup-frames.repeat:
         dvp_.read-frame: | _ _ | null
@@ -203,46 +257,73 @@ class Camera:
     the frame, and stops DVP again so internal DMA RAM is released while idle.
   */
   take-picture -> ByteArray:
-    if closed_: throw "CLOSED"
-    if running_:
-      return capture: | frame/Frame | frame.bytes.copy
-    start
-    try:
-      return capture: | frame/Frame | frame.bytes.copy
-    finally:
-      stop
+    op-mutex_.do:
+      if closed_: throw "CLOSED"
+      if running_:
+        return capture-locked_: | frame/Frame | frame.bytes.copy
+      start-locked_
+      try:
+        return capture-locked_: | frame/Frame | frame.bytes.copy
+      finally:
+        critical-do --no-respect-deadline:
+          if not closed_:
+            stop-locked_
+    unreachable
 
   /**
   Reconfigures resolution, format, or buffer layout cleanly while pausing DVP.
+
+  Validates parameters before closing the active `esp32.dvp.Port` and performs a
+    best-effort rollback to the previous configuration if reconfiguration fails.
   */
   reconfigure
       --frame-size/FrameSize=frame-size_
       --format/int=format_
       --jpeg-quality/int=jpeg-quality_
       --buffer-size/int?=null
-      --fb-count/int?=null
-      --grab-latest/bool?=null -> none:
-    if closed_: throw "CLOSED"
-    was-running := running_
-    if dvp_:
-      dvp_.close
-      dvp_ = null
-    running_ = false
+      --buffer-count/int=buffer-count_
+      --grab-latest/bool=grab-latest_ -> none:
+    op-mutex_.do:
+      if closed_: throw "CLOSED"
+      validate-params_ frame-size format jpeg-quality buffer-count buffer-size
 
-    new-fb-count := fb-count or fb-count_
-    new-grab-latest := (grab-latest != null) ? grab-latest : grab-latest_
+      next-custom-buffer-size/int? := null
+      if buffer-size != null:
+        next-custom-buffer-size = buffer-size
+      else if format == format_ and (same-frame-size_ frame-size frame-size_):
+        next-custom-buffer-size = custom-buffer-size_
 
-    sensor_.configure --frame-size=frame-size --format=format --jpeg-quality=jpeg-quality
-    dvp_ = create-dvp-port_ frame-size format jpeg-quality new-fb-count buffer-size new-grab-latest
-    frame-size_ = frame-size
-    format_ = format
-    jpeg-quality_ = jpeg-quality
-    fb-count_ = new-fb-count
-    grab-latest_ = new-grab-latest
-    needs-warmup_ = true
+      was-running := running_
+      if dvp_:
+        dvp_.close
+        dvp_ = null
+      running_ = false
 
-    if was-running:
-      start
+      succeeded := false
+      try:
+        sensor_.configure --frame-size=frame-size --format=format --jpeg-quality=jpeg-quality
+        dvp_ = create-dvp-port_ frame-size format jpeg-quality buffer-count next-custom-buffer-size grab-latest
+        frame-size_ = frame-size
+        format_ = format
+        jpeg-quality_ = jpeg-quality
+        buffer-count_ = buffer-count
+        custom-buffer-size_ = next-custom-buffer-size
+        grab-latest_ = grab-latest
+        needs-warmup_ = true
+        if was-running:
+          start-locked_
+        succeeded = true
+      finally:
+        if not succeeded and not closed_:
+          if dvp_:
+            catch: dvp_.close
+            dvp_ = null
+          running_ = false
+          catch:
+            sensor_.configure --frame-size=frame-size_ --format=format_ --jpeg-quality=jpeg-quality_
+            dvp_ = create-dvp-port_ frame-size_ format_ jpeg-quality_ buffer-count_ custom-buffer-size_ grab-latest_
+            if was-running:
+              start-locked_
 
   /** Sets the optional onboard flash LED GPIO level (`0` or `1`). */
   set-flash-led enable/bool -> none:
@@ -257,6 +338,7 @@ class Camera:
       if closed_: return
       closed_ = true
       running_ = false
+      remove-finalizer this
       if dvp_:
         dvp_.close
         dvp_ = null

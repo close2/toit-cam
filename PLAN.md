@@ -159,9 +159,10 @@ main:
   camera := esp32-cam.Camera
       --pins=esp32-cam.PinConfig.AI-THINKER
       --frame-size=esp32-cam.FRAMESIZE-VGA
-      --pixel-format=esp32-cam.PIXEL-FORMAT-JPEG
+      --format=esp32-cam.PIXEL-FORMAT-JPEG
       --jpeg-quality=12        // 0..63 (lower = higher quality).
       --buffer-count=2         // Double-buffered for MJPEG streaming.
+      --xclk-frequency=20_000_000
   defer: camera.close
 
   // Sensor controls perform fallible I2C/SCCB writes, so explicit `set-*` methods are used.
@@ -202,7 +203,7 @@ main:
 1. **Core Abstractions (`src/sccb.toit`, `src/sensor.toit`, `src/pins.toit`):**
    - `SccbRegisters` (STOP-separated read transactions + bank register cache for 8-bit banked sensors, plus 16-bit big-endian register address support for future OV3660/OV5640).
    - `FrameSize`, `PixelFormat`, `Sensor` interface, and `PinConfig` presets.
-2. **OV2640 Driver (`src/ov2640.toit`, `src/ov2640_regs.toit`):**
+2. **OV2640 Driver (`src/ov2640.toit`, `src/ov2640-regs.toit`):**
    - Chip ID verification (`PID = 0x26`), soft reset, PLL/clock divider setup matched to XCLK, UXGA/SVGA base modes + DSP windowing/scaling across standard frame sizes, output formats (`JPEG`, `RGB565`, `YUV422`, `GRAYSCALE`), JPEG quality (`QS`), `set-vertical-flip`/`set-horizontal-mirror`, brightness/contrast/saturation, AEC/AGC/AWB, and internal colorbar test pattern.
 3. **High-Level `Camera` & `Frame` (`src/camera.toit`):**
    - Power-up sequence (`pwdn`/`reset` + XCLK stabilization before SCCB probe), optional shared `--i2c-bus`, automatic warm-up frame discard after format/resolution changes, and single-shot (`take-picture` auto start/stop) vs. streaming (`start`/`capture`/`stop`) lifecycle.
@@ -212,9 +213,10 @@ main:
    - Host tests with a mock I2C device verifying `SccbRegisters` bank switching, STOP-separated read sequencing, and OV2640 register writes.
    - VM/ESP32 tests verifying DVP GPIO pool conflicts, `in-lease_` nested-capture rejection, clean close/reopen, and external `ByteArray` + `ByteArraySlice_` neutering safety.
 2. **Hardware Qualification & Examples:**
-   - `examples/colorbar_self_test.toit` — Deterministic validation capturing OV2640's internal colorbar in `RGB565` and `JPEG` (`0xFF 0xD8`..`0xFF 0xD9`).
+   - `examples/colorbar-self-test.toit` — Deterministic validation capturing OV2640's internal colorbar in `RGB565` and `JPEG` (`0xFF 0xD8`..`0xFF 0xD9`).
    - `examples/snapshot.toit` — Single-shot capture with optional flash LED control.
-   - `examples/mjpeg_server.toit` — Zero-copy HTTP `multipart/x-mixed-replace` MJPEG stream server reporting FPS and `dropped-frames`.
+   - `examples/mjpeg-server.toit` — Zero-copy HTTP `multipart/x-mixed-replace` MJPEG stream server reporting FPS and `dropped-frames`.
+- **Hardening & verification notes:** `SccbRegisters` serializes multi-op transactions via a `monitor.Mutex`, allocates per-call address buffers, and invalidates `current-bank` prior to bank writes; `Camera` serializes `start`/`stop`/`capture`/`take-picture`/`reconfigure` with rollback and a VM finalizer; `examples/mjpeg-server.toit` enforces HTTP request timeouts, `404`/`503` responses, `no-delay`/`keep-alive`, and per-frame write timeouts.
 
 ### Implementation Status (Verified)
 - **ESP-IDF v6.1.1 upgrade PR:** https://github.com/toitlang/toit/pull/3436

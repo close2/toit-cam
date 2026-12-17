@@ -1,20 +1,24 @@
 // Copyright (C) 2026 Toit contributors. All rights reserved.
 // Use of this source code is governed by a Zero-Clause BSD license that can be
-// found in the LICENSE file.
+// found in the TESTS_LICENSE file.
 
 import expect show *
+import monitor
 import serial
 
-import ..src.sccb show SccbRegisters
+import esp32-cam.sccb show SccbRegisters
 
 class MockSccbDevice implements serial.Device:
   ops/List := []
   next-read/ByteArray := #[0x00]
+  fail-writes/bool := false
+  yield-on-io/bool := false
 
   registers -> serial.Registers:
     return SccbRegisters this
 
   read amount/int -> ByteArray:
+    if yield-on-io: yield
     ops.add ["R", amount]
     if next-read.size >= amount:
       return next-read[0..amount].copy
@@ -23,14 +27,18 @@ class MockSccbDevice implements serial.Device:
     return out
 
   write bytes/ByteArray -> none:
+    if yield-on-io: yield
+    if fail-writes: throw "BUS_ERROR"
     ops.add ["W", bytes.copy]
 
 main:
   test-stop-separated-read
   test-bank-caching
+  test-failed-bank-write
+  test-concurrent-serialization
   test-16bit-addressing
   test-update-and-tables
-  print "sccb_test passed."
+  print "sccb-test passed."
 
 test-stop-separated-read -> none:
   dev := MockSccbDevice
@@ -80,10 +88,66 @@ test-bank-caching -> none:
   expect-equals 3 dev.ops.size
   expect-equals #[0xff, 0x00] dev.ops[2][1]
 
+  // Empty write-bytes payload must throw INVALID_ARGUMENT.
+  expect-throw "INVALID_ARGUMENT": regs.write-bytes 0x12 #[]
+
   // Invalid bank arguments throw.
   expect-throw "INVALID_ARGUMENT": regs.select-bank 256
   no-bank := SccbRegisters dev --no-banked
   expect-throw "INVALID_STATE": no-bank.select-bank 0
+
+test-failed-bank-write -> none:
+  dev := MockSccbDevice
+  regs := SccbRegisters dev --bank-register=0xff
+  regs.select-bank 1
+  expect-equals 1 regs.current-bank
+
+  dev.fail-writes = true
+  expect-throw "BUS_ERROR": regs.select-bank 0
+  expect-null regs.current-bank
+
+  dev.fail-writes = false
+  regs.select-bank 1
+  expect-equals 1 regs.current-bank
+
+test-concurrent-serialization -> none:
+  dev := MockSccbDevice
+  dev.next-read = #[0xaa]
+  dev.yield-on-io = true
+  regs := SccbRegisters dev --bank-register=0xff
+
+  latch-a := monitor.Latch
+  latch-b := monitor.Latch
+  task::
+    try:
+      5.repeat:
+        regs.update-u8 0x12 --mask=0x0f --value=0x05
+    finally:
+      latch-a.set true
+  task::
+    try:
+      5.repeat:
+        regs.read-u8 0x0a
+    finally:
+      latch-b.set true
+  latch-a.get
+  latch-b.get
+
+  // Verify every read-modify-write triplet [W addr, R 1, W addr+val] remained atomic.
+  i := 0
+  while i < dev.ops.size:
+    expect-equals "W" dev.ops[i][0]
+    addr-len := (dev.ops[i][1] as ByteArray).size
+    expect-equals 1 addr-len
+    reg := (dev.ops[i][1] as ByteArray)[0]
+    expect-equals "R" dev.ops[i + 1][0]
+    if reg == 0x12:
+      expect-equals "W" dev.ops[i + 2][0]
+      expect-equals 2 (dev.ops[i + 2][1] as ByteArray).size
+      i += 3
+    else:
+      expect-equals 0x0a reg
+      i += 2
 
 test-16bit-addressing -> none:
   dev := MockSccbDevice

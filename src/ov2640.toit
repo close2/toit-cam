@@ -5,7 +5,7 @@
 import serial
 import system
 
-import .ov2640_regs
+import .ov2640-regs
 import .sccb
 import .sensor
 
@@ -26,6 +26,9 @@ class Ov2640 implements Sensor:
   regs_/SccbRegisters
   pid_/int := 0
   ver_/int := 0
+  sde-ctrl_/int := 0
+  brightness-level_/int := 0
+  contrast-level_/int := 0
 
   constructor device/serial.Device:
     regs_ = SccbRegisters device --reg-addr-width=1 --bank-register=OV2640-BANK-SEL
@@ -81,9 +84,17 @@ class Ov2640 implements Sensor:
     ver_ = regs_.read-u8 OV2640-VER-REG
 
     regs_.write-reg-value-pairs OV2640-SETTINGS-CIF
+    sde-ctrl_ = 0
+    brightness-level_ = 0
+    contrast-level_ = 0
 
+  /** Configures sensor resolution, aspect ratio, format, and JPEG quality. */
   configure --frame-size/FrameSize --format/int --jpeg-quality/int -> none:
     if not (PIXEL-FORMAT-JPEG <= format <= PIXEL-FORMAT-GRAYSCALE):
+      throw "INVALID_ARGUMENT"
+    if not (0 <= jpeg-quality <= 63):
+      throw "INVALID_ARGUMENT"
+    if not (0 <= frame-size.aspect-ratio < OV2640-RATIO-TABLE.size):
       throw "INVALID_ARGUMENT"
 
     ratio := OV2640-RATIO-TABLE[frame-size.aspect-ratio]
@@ -92,15 +103,20 @@ class Ov2640 implements Sensor:
     max-x := ratio[2]
     max-y := ratio[3]
 
+    if (frame-size.width & 3) != 0 or (frame-size.height & 3) != 0:
+      throw "INVALID_ARGUMENT"
+    if frame-size.width > max-x or frame-size.height > max-y:
+      throw "INVALID_ARGUMENT"
+
     mode/int := MODE-UXGA_
-    if frame-size.width <= 400 and frame-size.height <= 296:
+    if frame-size.width <= (max-x / 4) and frame-size.height <= (min 296 (max-y / 4)):
       mode = MODE-CIF_
       max-x /= 4
       max-y /= 4
       offset-x /= 4
       offset-y /= 4
       if max-y > 296: max-y = 296
-    else if frame-size.width <= 800 and frame-size.height <= 600:
+    else if frame-size.width <= (max-x / 2) and frame-size.height <= (max-y / 2):
       mode = MODE-SVGA_
       max-x /= 2
       max-y /= 2
@@ -196,47 +212,83 @@ class Ov2640 implements Sensor:
       throw "INVALID_ARGUMENT"
     sleep --ms=10
 
+  /** Sets JPEG quantization factor (`0..63`, lower gives higher quality). */
   set-jpeg-quality quality/int -> none:
     if not 0 <= quality <= 63: throw "INVALID_ARGUMENT"
     regs_.select-bank OV2640-BANK-DSP
     regs_.write-u8 OV2640-DSP-QS quality
 
+  /** Enables or disables vertical image flip. */
   set-vertical-flip enable/bool -> none:
     mask := OV2640-REG04-VFLIP | OV2640-REG04-VREF-EN
     regs_.select-bank OV2640-BANK-SENSOR
     regs_.update-u8 OV2640-REG04 --mask=mask --value=(enable ? mask : 0)
 
+  /** Enables or disables horizontal image mirror. */
   set-horizontal-mirror enable/bool -> none:
     regs_.select-bank OV2640-BANK-SENSOR
     regs_.update-u8 OV2640-REG04 --mask=OV2640-REG04-HFLIP --value=(enable ? OV2640-REG04-HFLIP : 0)
 
+  /** Enables or disables the internal color-bar test pattern. */
   set-colorbar enable/bool -> none:
     regs_.select-bank OV2640-BANK-SENSOR
     regs_.update-u8 OV2640-COM7 --mask=OV2640-COM7-COLOR-BAR --value=(enable ? OV2640-COM7-COLOR-BAR : 0)
 
+  /** Sets image brightness in `-2..2` while preserving contrast and saturation. */
   set-brightness level/int -> none:
-    write-level-table_ level OV2640-BRIGHTNESS-REGS 10
-
-  set-contrast level/int -> none:
-    write-level-table_ level OV2640-CONTRAST-REGS 14
-
-  set-saturation level/int -> none:
-    write-level-table_ level OV2640-SATURATION-REGS 10
-
-  write-level-table_ level/int table/ByteArray stride/int -> none:
     if not -2 <= level <= 2: throw "INVALID_ARGUMENT"
-    offset := (level + 2) * stride
-    regs_.select-bank OV2640-BANK-DSP
-    regs_.write-reg-value-pairs table[offset..offset + stride]
+    brightness-level_ = level
+    sde-ctrl_ |= 0x04
+    apply-brightness-contrast_
 
+  /** Sets image contrast in `-2..2` while preserving brightness and saturation. */
+  set-contrast level/int -> none:
+    if not -2 <= level <= 2: throw "INVALID_ARGUMENT"
+    contrast-level_ = level
+    sde-ctrl_ |= 0x04
+    apply-brightness-contrast_
+
+  apply-brightness-contrast_ -> none:
+    gain := 0x20 + contrast-level_ * 4
+    offset := 0x20 + brightness-level_ * 16 - contrast-level_ * 10
+    reg09 := offset.abs & 0xff
+    reg0a := offset < 0 ? 0x0e : 0x06
+    regs_.select-bank OV2640-BANK-DSP
+    regs_.write-reg-value-pairs #[
+      OV2640-DSP-BPADDR, 0x00,
+      OV2640-DSP-BPDATA, sde-ctrl_,
+      OV2640-DSP-BPADDR, 0x07,
+      OV2640-DSP-BPDATA, 0x20,
+      OV2640-DSP-BPDATA, gain,
+      OV2640-DSP-BPDATA, reg09,
+      OV2640-DSP-BPDATA, reg0a,
+    ]
+
+  /** Sets color saturation in `-2..2` while preserving brightness and contrast. */
+  set-saturation level/int -> none:
+    if not -2 <= level <= 2: throw "INVALID_ARGUMENT"
+    sde-ctrl_ |= 0x02
+    uv := 0x48 + level * 0x10
+    regs_.select-bank OV2640-BANK-DSP
+    regs_.write-reg-value-pairs #[
+      OV2640-DSP-BPADDR, 0x00,
+      OV2640-DSP-BPDATA, sde-ctrl_,
+      OV2640-DSP-BPADDR, 0x03,
+      OV2640-DSP-BPDATA, uv,
+      OV2640-DSP-BPDATA, uv,
+    ]
+
+  /** Enables or disables automatic exposure control (AEC). */
   set-auto-exposure enable/bool -> none:
     regs_.select-bank OV2640-BANK-SENSOR
     regs_.update-u8 OV2640-COM8 --mask=OV2640-COM8-AEC-EN --value=(enable ? OV2640-COM8-AEC-EN : 0)
 
+  /** Enables or disables automatic gain control (AGC). */
   set-auto-gain enable/bool -> none:
     regs_.select-bank OV2640-BANK-SENSOR
     regs_.update-u8 OV2640-COM8 --mask=OV2640-COM8-AGC-EN --value=(enable ? OV2640-COM8-AGC-EN : 0)
 
+  /** Enables or disables automatic white balance (AWB). */
   set-auto-white-balance enable/bool -> none:
     regs_.select-bank OV2640-BANK-DSP
     regs_.update-u8 OV2640-DSP-CTRL1 --mask=0x08 --value=(enable ? 0x08 : 0)

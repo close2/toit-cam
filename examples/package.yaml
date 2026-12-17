@@ -1,0 +1,3 @@
+dependencies:
+  esp32-cam:
+    path: ..

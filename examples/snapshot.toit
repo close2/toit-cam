@@ -1,12 +1,12 @@
 // Copyright (C) 2026 Toit contributors. All rights reserved.
 // Use of this source code is governed by a Zero-Clause BSD license that can be
-// found in the LICENSE file.
+// found in the EXAMPLES_LICENSE file.
 
 /**
 Captures a single JPEG still image with optional flash illumination.
 */
 
-import ..src.esp32_cam show *
+import esp32-cam show *
 
 main:
   camera := Camera
@@ -14,7 +14,7 @@ main:
       --frame-size=FRAMESIZE-SVGA
       --format=PIXEL-FORMAT-JPEG
       --jpeg-quality=10
-      --fb-count=1
+      --buffer-count=1
   try:
     camera.set-flash-led true
     sleep --ms=50

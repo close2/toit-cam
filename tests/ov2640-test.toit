@@ -1,14 +1,14 @@
 // Copyright (C) 2026 Toit contributors. All rights reserved.
 // Use of this source code is governed by a Zero-Clause BSD license that can be
-// found in the LICENSE file.
+// found in the TESTS_LICENSE file.
 
 import expect show *
 import serial
 
-import ..src.ov2640 show Ov2640
-import ..src.ov2640_regs
-import ..src.sccb show SccbRegisters
-import ..src.sensor
+import esp32-cam.ov2640 show Ov2640
+import esp32-cam.ov2640-regs show *
+import esp32-cam.sccb show SccbRegisters
+import esp32-cam.sensor show *
 
 class MockOv2640Device implements serial.Device:
   banks/List := [ByteArray 256, ByteArray 256]
@@ -45,8 +45,9 @@ class MockOv2640Device implements serial.Device:
 main:
   test-pid-verification
   test-init-and-configure
+  test-custom-frame-validation
   test-image-controls
-  print "ov2640_test passed."
+  print "ov2640-test passed."
 
 test-pid-verification -> none:
   dev := MockOv2640Device
@@ -99,6 +100,30 @@ test-init-and-configure -> none:
   expect-equals ((1200 / 4) & 0xff) dev.banks[OV2640-BANK-DSP][OV2640-DSP-ZMOH]
   expect-equals (((1200 / 4) >> 6) & 0x04) | (((1600 / 4) >> 8) & 0x03) dev.banks[OV2640-BANK-DSP][OV2640-DSP-ZMHH]
 
+test-custom-frame-validation -> none:
+  dev := MockOv2640Device
+  dev.banks[OV2640-BANK-SENSOR][OV2640-PID-REG] = Ov2640.PID
+  ov := Ov2640 dev
+  ov.init
+
+  // Invalid JPEG quality, aspect ratios, odd alignment, and bounds exceeding ratio.
+  expect-throw "INVALID_ARGUMENT":
+    ov.configure --frame-size=FRAMESIZE-VGA --format=PIXEL-FORMAT-RGB565 --jpeg-quality=64
+  expect-throw "INVALID_ARGUMENT":
+    ov.configure --frame-size=(FrameSize 320 240 "BAD-RATIO" --aspect-ratio=99) --format=PIXEL-FORMAT-JPEG --jpeg-quality=12
+  expect-throw "INVALID_ARGUMENT":
+    ov.configure --frame-size=(FrameSize 322 240 "BAD-W") --format=PIXEL-FORMAT-JPEG --jpeg-quality=12
+  expect-throw "INVALID_ARGUMENT":
+    ov.configure --frame-size=(FrameSize 320 242 "BAD-H") --format=PIXEL-FORMAT-JPEG --jpeg-quality=12
+  expect-throw "INVALID_ARGUMENT":
+    ov.configure --frame-size=(FrameSize 800 800 "TOO-WIDE" --aspect-ratio=ASPECT-RATIO-9X16) --format=PIXEL-FORMAT-JPEG --jpeg-quality=12
+
+  // 352x240 in 9:16 (max_x = 676) exceeds SVGA (338) so it must select UXGA mode (HSIZE = 676 / 4 = 169).
+  tall-crop := FrameSize 352 240 "TALL-CROP" --aspect-ratio=ASPECT-RATIO-9X16
+  ov.configure --frame-size=tall-crop --format=PIXEL-FORMAT-RGB565 --jpeg-quality=12
+  expect-equals 169 dev.banks[OV2640-BANK-DSP][OV2640-DSP-HSIZE]
+  expect-equals (352 / 4) dev.banks[OV2640-BANK-DSP][OV2640-DSP-ZMOW]
+
 test-image-controls -> none:
   dev := MockOv2640Device
   dev.banks[OV2640-BANK-SENSOR][OV2640-PID-REG] = Ov2640.PID
@@ -126,9 +151,44 @@ test-image-controls -> none:
   ov.set-auto-white-balance true
   expect-equals 0x08 (dev.banks[OV2640-BANK-DSP][OV2640-DSP-CTRL1] & 0x08)
 
+  ov.set-saturation 1
+  ov.set-brightness 1
+  ov.set-contrast 2
+
+  // Verify BPADDR writes preserved both saturation (0x02) and contrast/brightness (0x04) bits.
+  bp-writes := []
+  pending-bp := 0
+  dev.transactions.do:
+    if it[0] == "WR" and it[1] == OV2640-BANK-DSP:
+      if it[2] == OV2640-DSP-BPADDR:
+        pending-bp = it[3]
+      else if it[2] == OV2640-DSP-BPDATA:
+        bp-writes.add [pending-bp, it[3]]
+  // Final BPADDR 0x00 write from set-contrast after set-saturation + set-brightness must be 0x06.
+  ctrl-writes := bp-writes.filter: it[0] == 0x00
+  expect ctrl-writes.size >= 3
+  expect-equals 0x02 ctrl-writes[ctrl-writes.size - 3][1]
+  expect-equals 0x06 ctrl-writes[ctrl-writes.size - 2][1]
+  expect-equals 0x06 ctrl-writes[ctrl-writes.size - 1][1]
+
+  // Verify combined contrast=2 (+0x08 gain) + brightness=1 (+0x10 offset - 2*10 = 0x1c) BPDATA stream.
+  expect-equals 0x20 bp-writes[bp-writes.size - 4][1]
+  expect-equals 0x28 bp-writes[bp-writes.size - 3][1]
+  expect-equals 0x1c bp-writes[bp-writes.size - 2][1]
+  expect-equals 0x06 bp-writes[bp-writes.size - 1][1]
+
+  // Verify negative offset produces sign bit (0x0e).
   ov.set-brightness -2
   ov.set-contrast 2
-  ov.set-saturation 1
+  expect-equals 0x0e dev.banks[OV2640-BANK-DSP][OV2640-DSP-BPDATA]
+
+  // Re-init must reset SDE state so brightness/contrast clears saturation flag.
+  ov.init
+  dev.transactions.clear
+  ov.set-contrast 0
+  expect-equals 0x04 (dev.transactions.filter:
+    it[0] == "WR" and it[1] == OV2640-BANK-DSP and it[2] == OV2640-DSP-BPDATA).first[3]
+
   expect-throw "INVALID_ARGUMENT": ov.set-brightness -3
   expect-throw "INVALID_ARGUMENT": ov.set-contrast 3
   expect-throw "INVALID_ARGUMENT": ov.set-saturation 3

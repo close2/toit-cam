@@ -1,6 +1,6 @@
 // Copyright (C) 2026 Toit contributors. All rights reserved.
 // Use of this source code is governed by a Zero-Clause BSD license that can be
-// found in the LICENSE file.
+// found in the EXAMPLES_LICENSE file.
 
 /**
 Deterministic hardware self-test using the OV2640's internal color-bar test
@@ -11,14 +11,14 @@ non-constant pixel variance across color bars, and `0xFF 0xD8`..`0xFF 0xD9` JPEG
 framing.
 */
 
-import ..src.esp32_cam show *
+import esp32-cam show *
 
 main:
   camera := Camera
       --pins=PinConfig.AI-THINKER
       --frame-size=FRAMESIZE-QVGA
       --format=PIXEL-FORMAT-RGB565
-      --fb-count=1
+      --buffer-count=1
   try:
     camera.sensor.set-colorbar true
 
@@ -40,7 +40,7 @@ main:
         --frame-size=FRAMESIZE-VGA
         --format=PIXEL-FORMAT-JPEG
         --jpeg-quality=12
-        --fb-count=2
+        --buffer-count=2
     jpeg := camera.take-picture
     if jpeg.size < 100 or jpeg[0] != 0xff or jpeg[1] != 0xd8 or
         jpeg[jpeg.size - 2] != 0xff or jpeg[jpeg.size - 1] != 0xd9:

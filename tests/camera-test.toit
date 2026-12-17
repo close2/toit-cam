@@ -54,6 +54,8 @@ test-camera-validation -> none:
   expect-throw "INVALID_ARGUMENT":
     Camera --pins=pins --xclk-frequency=-100 --sensor=MockSensor
   expect-throw "INVALID_ARGUMENT":
+    Camera --pins=pins --xclk-frequency=40_000_001 --sensor=MockSensor
+  expect-throw "INVALID_ARGUMENT":
     Camera --pins=pins --format=99 --sensor=MockSensor
   expect-throw "INVALID_ARGUMENT":
     Camera --pins=pins --jpeg-quality=-1 --sensor=MockSensor
@@ -66,7 +68,17 @@ test-camera-validation -> none:
   expect-throw "INVALID_ARGUMENT":
     Camera --pins=pins --buffer-size=8 --sensor=MockSensor
   expect-throw "INVALID_ARGUMENT":
+    Camera --pins=pins --frame-size=FRAMESIZE-QVGA --format=PIXEL-FORMAT-RGB565 --buffer-size=1024 --sensor=MockSensor
+  expect-throw "INVALID_ARGUMENT":
     Camera --pins=pins --frame-size=(FrameSize 322 240 "BAD-ALIGN") --sensor=MockSensor
+  expect-throw "INVALID_ARGUMENT":
+    Camera --pins=pins --frame-size=(FrameSize 800 800 "TOO-WIDE" --aspect-ratio=99)
+
+  // Valid raw buffer-size and 40 MHz XCLK pass validation before hitting host DVP primitive.
+  mock-raw := MockSensor
+  expect-throw "PRIMITIVE_LOOKUP_FAILED":
+    Camera --pins=pins --xclk-frequency=40_000_000 --frame-size=FRAMESIZE-QVGA --format=PIXEL-FORMAT-RGB565 --buffer-size=(320 * 240 * 2) --sensor=mock-raw
+  expect-equals 1 mock-raw.init-calls
 
   // Valid arguments pass Toit validation and invoke sensor.init + sensor.configure
   // before hitting host PRIMITIVE_LOOKUP_FAILED on dvp.Port.

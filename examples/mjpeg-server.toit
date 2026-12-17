@@ -60,6 +60,8 @@ read-request-path reader/any -> string?:
         break
   line-end := request-buf.index-of "\n"
   if line-end < 0: return null
+  if (request-buf.index-of "\r\n\r\n") < 0 and (request-buf.index-of "\n\n") < 0:
+    return null
   first-line := request-buf[..line-end].trim
   parts := first-line.split " "
   if parts.size < 2: return null
@@ -110,6 +112,7 @@ serve-client socket/any camera/Camera -> none:
         frames = 0
         window-start = Time.monotonic-us
   finally:
-    if claimed-stream:
-      active-stream = false
-    socket.close
+    critical-do --no-respect-deadline:
+      if claimed-stream:
+        active-stream = false
+      socket.close

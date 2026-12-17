@@ -36,6 +36,7 @@ main:
   test-bank-caching
   test-failed-bank-write
   test-concurrent-serialization
+  test-concurrent-atomic-bank-and-widths
   test-16bit-addressing
   test-update-and-tables
   print "sccb-test passed."
@@ -93,8 +94,16 @@ test-bank-caching -> none:
 
   // Invalid bank arguments throw.
   expect-throw "INVALID_ARGUMENT": regs.select-bank 256
+  expect-throw "INVALID_ARGUMENT": regs.write-bytes 0xff #[1, 2]  // Crosses 0x100 boundary.
   no-bank := SccbRegisters dev --no-banked
   expect-throw "INVALID_STATE": no-bank.select-bank 0
+
+  // Multi-byte write covering bank-register (0xff) synchronizes current-bank.
+  dev.ops.clear
+  regs.write-bytes 0xfe #[0xaa, 0x01]
+  expect-equals 1 regs.current-bank
+  regs.select-bank 1
+  expect-equals 1 dev.ops.size  // Bank 1 already cached.
 
 test-failed-bank-write -> none:
   dev := MockSccbDevice
@@ -148,6 +157,70 @@ test-concurrent-serialization -> none:
     else:
       expect-equals 0x0a reg
       i += 2
+
+test-concurrent-atomic-bank-and-widths -> none:
+  dev := MockSccbDevice
+  dev.next-read = #[0x55]
+  dev.yield-on-io = true
+  regs := SccbRegisters dev --bank-register=0xff
+
+  latch-0 := monitor.Latch
+  latch-1 := monitor.Latch
+  task::
+    try:
+      5.repeat:
+        regs.write-u8 0x10 0xaa --bank=0
+        regs.read-u8 0x10 --bank=0
+    finally:
+      latch-0.set true
+  task::
+    try:
+      5.repeat:
+        regs.update-u8 0x20 --mask=0x0f --value=0x05 --bank=1
+        regs.write-reg-value-pairs #[0x21, 0x77] --bank=1
+    finally:
+      latch-1.set true
+  latch-0.get
+  latch-1.get
+
+  // Every bus access targeting 0x10 must occur while active bank == 0,
+  // and 0x20/0x21 must occur while active bank == 1.
+  active-bank := -1
+  dev.ops.do: | op |
+    if op[0] == "W":
+      bytes := op[1] as ByteArray
+      if bytes[0] == 0xff:
+        active-bank = bytes[1]
+      else if bytes[0] == 0x10:
+        expect-equals 0 active-bank
+      else if bytes[0] == 0x20 or bytes[0] == 0x21:
+        expect-equals 1 active-bank
+
+  // Width writer overrides allocate fresh buffers and never share state across yields.
+  dev.ops.clear
+  regs16 := SccbRegisters dev --reg-addr-width=2
+  l1 := monitor.Latch
+  l2 := monitor.Latch
+  task::
+    try:
+      regs16.write-u16-be 0x3000 0x1234
+      regs16.write-u16-le 0x3002 0x5678
+    finally:
+      l1.set true
+  task::
+    try:
+      regs16.write-u32-be 0x3010 0x89abcdef
+      regs16.write-32-le 0x3020 -2
+    finally:
+      l2.set true
+  l1.get
+  l2.get
+
+  writes := dev.ops.map: it[1]
+  expect (writes.contains #[0x30, 0x00, 0x12, 0x34])
+  expect (writes.contains #[0x30, 0x02, 0x78, 0x56])
+  expect (writes.contains #[0x30, 0x10, 0x89, 0xab, 0xcd, 0xef])
+  expect (writes.contains #[0x30, 0x20, 0xfe, 0xff, 0xff, 0xff])
 
 test-16bit-addressing -> none:
   dev := MockSccbDevice

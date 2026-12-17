@@ -139,6 +139,9 @@ test-image-controls -> none:
 
   ov.set-colorbar true
   expect-equals OV2640-COM7-COLOR-BAR (dev.banks[OV2640-BANK-SENSOR][OV2640-COM7] & OV2640-COM7-COLOR-BAR)
+  // Reconfiguring format/resolution preserves colorbar until disabled or re-initialized.
+  ov.configure --frame-size=FRAMESIZE-VGA --format=PIXEL-FORMAT-JPEG --jpeg-quality=12
+  expect-equals OV2640-COM7-COLOR-BAR (dev.banks[OV2640-BANK-SENSOR][OV2640-COM7] & OV2640-COM7-COLOR-BAR)
   ov.set-colorbar false
   expect-equals 0 (dev.banks[OV2640-BANK-SENSOR][OV2640-COM7] & OV2640-COM7-COLOR-BAR)
 
@@ -182,12 +185,23 @@ test-image-controls -> none:
   ov.set-contrast 2
   expect-equals 0x0e dev.banks[OV2640-BANK-DSP][OV2640-DSP-BPDATA]
 
-  // Re-init must reset SDE state so brightness/contrast clears saturation flag.
+  // Re-init must reset SDE and colorbar state.
+  ov.set-colorbar true
   ov.init
+  expect-equals 0 (dev.banks[OV2640-BANK-SENSOR][OV2640-COM7] & OV2640-COM7-COLOR-BAR)
   dev.transactions.clear
   ov.set-contrast 0
   expect-equals 0x04 (dev.transactions.filter:
     it[0] == "WR" and it[1] == OV2640-BANK-DSP and it[2] == OV2640-DSP-BPDATA).first[3]
+
+  // Static config validation & from-registers constructor.
+  Ov2640.validate-config --frame-size=FRAMESIZE-VGA --format=PIXEL-FORMAT-JPEG --jpeg-quality=12
+  expect-throw "INVALID_ARGUMENT":
+    Ov2640.validate-config --frame-size=FRAMESIZE-VGA --format=99 --jpeg-quality=12
+  expect-throw "INVALID_ARGUMENT":
+    Ov2640.validate-config --frame-size=(FrameSize 800 800 "BAD" --aspect-ratio=ASPECT-RATIO-9X16) --format=PIXEL-FORMAT-JPEG --jpeg-quality=12
+  custom := Ov2640.from-registers (SccbRegisters dev)
+  expect-equals "OV2640" custom.name
 
   expect-throw "INVALID_ARGUMENT": ov.set-brightness -3
   expect-throw "INVALID_ARGUMENT": ov.set-contrast 3

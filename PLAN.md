@@ -163,21 +163,22 @@ main:
       --jpeg-quality=12        // 0..63 (lower = higher quality).
       --buffer-count=2         // Double-buffered for MJPEG streaming.
       --xclk-frequency=20_000_000
-  defer: camera.close
+  try:
+    // Sensor controls perform fallible I2C/SCCB writes, so explicit `set-*` methods are used.
+    camera.sensor.set-vertical-flip true
+    camera.sensor.set-horizontal-mirror true
 
-  // Sensor controls perform fallible I2C/SCCB writes, so explicit `set-*` methods are used.
-  camera.sensor.set-vertical-flip true
-  camera.sensor.set-horizontal-mirror true
+    // 1. Simple snapshot (auto-starts/stops DVP if currently stopped, freeing internal DMA RAM):
+    jpeg /ByteArray := camera.take-picture
 
-  // 1. Simple snapshot (auto-starts/stops DVP if currently stopped, freeing internal DMA RAM):
-  jpeg /ByteArray := camera.take-picture
-
-  // 2. Zero-copy streaming (frame buffer leased for the duration of the block):
-  camera.start
-  while true:
-    camera.capture: | frame/esp32-cam.Frame |
-      // frame.bytes, frame.width, frame.height, frame.format, frame.timestamp-us
-      stream.write-frame frame.bytes
+    // 2. Zero-copy streaming (frame buffer leased for the duration of the block):
+    camera.start
+    while true:
+      camera.capture: | frame/esp32-cam.Frame |
+        // frame.bytes, frame.width, frame.height, frame.format, frame.timestamp-us
+        stream.write-frame frame.bytes
+  finally:
+    camera.close
 ```
 
 - Calling `camera.take-picture` while stopped transiently starts DVP, waits for a clean frame, copies the bytes, and stops DVP (freeing the classic ESP32 internal DMA bounce ring between periodic snapshots); when already started, it grabs and copies the next frame from the live stream.

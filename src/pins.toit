@@ -10,8 +10,11 @@ Immutable GPIO pin mapping and validation for parallel DVP ESP32 camera boards.
 class PinConfig:
   static MAX-GPIO-NUM_ ::= 48
 
-  /** Parallel data lines `[D0, D1, D2, D3, D4, D5, D6, D7]` (`Y2..Y9`). */
-  data/List ::= ?
+  data_/List ::= ?
+
+  /** Returns a defensive copy of parallel data lines `[D0..D7]` (`Y2..Y9`). */
+  data -> List:
+    return data_.copy
 
   /** Pixel clock input GPIO. */
   pclk/int ::= ?
@@ -41,8 +44,8 @@ class PinConfig:
   flash-led/int? ::= ?
 
   /**
-  Constructs a camera pin configuration after validating pin ranges,
-    uniqueness, and target SoC GPIO constraints.
+  Constructs an architecture-neutral camera pin configuration after validating
+    pin count, GPIO bounds, and uniqueness across all signals.
   */
   constructor
       --data/List
@@ -55,38 +58,62 @@ class PinConfig:
       --.pwdn/int?=null
       --.reset/int?=null
       --.flash-led/int?=null:
-    this.data = data.copy
+    data_ = data.copy
     validate_
 
   validate_ -> none:
-    if data.size != 8: throw "INVALID_ARGUMENT"
+    if data_.size != 8: throw "INVALID_ARGUMENT"
     seen := {}
-    data.do: | pin |
+    data_.do: | pin |
       if pin is not int: throw "INVALID_ARGUMENT"
-      check-pin_ (pin as int) seen --output=false
-    check-pin_ pclk seen --output=false
-    check-pin_ vsync seen --output=false
-    check-pin_ href seen --output=false
-    if xclk != null: check-pin_ xclk seen --output=true
-    check-pin_ siod seen --output=true
-    check-pin_ sioc seen --output=true
-    if pwdn != null: check-pin_ pwdn seen --output=true
-    if reset != null: check-pin_ reset seen --output=true
-    if flash-led != null: check-pin_ flash-led seen --output=true
+      check-pin-basic_ (pin as int) seen
+    check-pin-basic_ pclk seen
+    check-pin-basic_ vsync seen
+    check-pin-basic_ href seen
+    if xclk != null: check-pin-basic_ xclk seen
+    check-pin-basic_ siod seen
+    check-pin-basic_ sioc seen
+    if pwdn != null: check-pin-basic_ pwdn seen
+    if reset != null: check-pin-basic_ reset seen
+    if flash-led != null: check-pin-basic_ flash-led seen
 
-  static check-pin_ pin/int seen/Set --output/bool -> none:
+  static check-pin-basic_ pin/int seen/Set -> none:
     if not 0 <= pin <= MAX-GPIO-NUM_: throw "INVALID_ARGUMENT"
     if seen.contains pin: throw "INVALID_ARGUMENT"
-    arch := system.architecture
+    seen.add pin
+
+  /**
+  Validates this pin mapping against $arch (for example
+    $system.ARCHITECTURE-ESP32 or $system.ARCHITECTURE-ESP32S3).
+
+  Throws `"PERMISSION_DENIED"` when a mapped GPIO touches SPI flash pins
+    (`6..11` on ESP32, `26..32` on ESP32-S3), and `"INVALID_ARGUMENT"` for
+    non-existent pins or output roles assigned to input-only GPIOs (`34..39` on
+    ESP32).
+  */
+  validate-for-architecture arch/string? -> none:
+    data_.do: | pin | check-arch-pin_ (pin as int) arch --output=false
+    check-arch-pin_ pclk arch --output=false
+    check-arch-pin_ vsync arch --output=false
+    check-arch-pin_ href arch --output=false
+    if xclk != null: check-arch-pin_ xclk arch --output=true
+    check-arch-pin_ siod arch --output=true
+    check-arch-pin_ sioc arch --output=true
+    if pwdn != null: check-arch-pin_ pwdn arch --output=true
+    if reset != null: check-arch-pin_ reset arch --output=true
+    if flash-led != null: check-arch-pin_ flash-led arch --output=true
+
+  static check-arch-pin_ pin/int arch/string? --output/bool -> none:
     if arch == system.ARCHITECTURE-ESP32:
-      if pin > 39 or pin == 20 or pin == 24 or (28 <= pin <= 31) or (6 <= pin <= 11):
+      if 6 <= pin <= 11: throw "PERMISSION_DENIED"
+      if pin > 39 or pin == 20 or pin == 24 or (28 <= pin <= 31):
         throw "INVALID_ARGUMENT"
       if output and (34 <= pin <= 39):
         throw "INVALID_ARGUMENT"
     else if arch == system.ARCHITECTURE-ESP32S3:
-      if (22 <= pin <= 25) or (26 <= pin <= 32):
+      if 26 <= pin <= 32: throw "PERMISSION_DENIED"
+      if 22 <= pin <= 25:
         throw "INVALID_ARGUMENT"
-    seen.add pin
 
   /** AI-Thinker ESP32-CAM (OV2640 + PSRAM + microSD + flash LED on GPIO 4). */
   static AI-THINKER ::= PinConfig

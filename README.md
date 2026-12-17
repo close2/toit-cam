@@ -5,6 +5,20 @@
 Idiomatic, pure-Toit parallel DVP camera driver for ESP32 and ESP32-S3 built on
 Toit's stdlib `esp32.dvp`, `gpio.pwm`, `i2c`, and `serial.Registers`.
 
+## Installation
+
+Install via Jaguar:
+
+```bash
+jag pkg install github.com/close2/toit-cam
+```
+
+## Firmware Requirements
+
+- Requires Toit firmware built from ESP-IDF 6.1.1 with `CONFIG_TOIT_ENABLE_DVP=y`
+  (`esp32s3` or an `esp32-spiram` envelope with PSRAM enabled for classic
+  ESP32 camera boards such as AI-Thinker ESP32-CAM).
+
 ## Architecture
 
 - **Data plane (`esp32.dvp` in Toit VM):** Handles `I2S0` (classic ESP32) or

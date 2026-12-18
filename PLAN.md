@@ -41,8 +41,7 @@ Rather than wrapping Espressif's monolithic `espressif/esp32-camera` C component
 | Toit VM Native Resource (src/resources/dvp_esp32.cc)              |
 |  - Gated by CONFIG_TOIT_ENABLE_DVP                                |
 |  - Classic ESP32: I2S0 parallel slave + internal DMA bounce ring  |
-|  - ESP32-S3: LCD_CAM + GDMA direct-to-PSRAM                       |
-|  - (Future ESP32-P4: esp_cam_ctlr_new_dvp)                        |
+|  - ESP32-S3 / ESP32-P4: cam_hal/cam_ll + GDMA direct-to-PSRAM     |
 +-------------------------------------------------------------------+
 ```
 
@@ -51,7 +50,7 @@ Rather than wrapping Espressif's monolithic `espressif/esp32-camera` C component
 - **XCLK (10–24 MHz):** `lib/gpio/pwm.toit` (`src/resources/pwm_esp32.cc`) already supports frequencies up to `APB_CLK / 2 = 40 MHz`. Instantiating `pwm.Pwm --frequency=20_000_000` and starting a channel with `--duty-factor=0.5` reserves the LEDC timer/channel and GPIO pin through Toit's standard `ResourcePool` and `GpioPinReserver`.
 - **SCCB / Sensor Control:** Uses `i2c.Bus`, allowing the same bus to be shared safely with other I2C peripherals on the board (e.g., IMUs, PMICs, port expanders, displays).
   - **SCCB Repeated-START Quirk:** `i2c.Registers` (`lib/i2c.toit`) calls `device.read-address`, which performs a combined write+read transfer with a **Repeated START**. Classic OmniVision SCCB sensors such as **OV2640** require a full **STOP** condition between writing the 8-bit register address and reading the register value (otherwise reads return `0x00` or `0xFF`).
-  - **Pure-Toit Fix:** Implement a ~25-line `SccbRegisters extends serial.Registers` class in `toit-cam` that issues `device.write #[reg]` followed by `device.read count`, and opens the device with `--disable-ack-check` (already exposed by `i2c.Bus.device`) where SCCB hardware requires it.
+  - **Pure-Toit Fix:** Implement `SccbRegisters extends serial.Registers` in `toit-cam` that issues `device.write #[reg]` followed by `device.read count`. I2C ACK checking remains enabled by default (matching `esp32-camera`) so disconnected sensors fail promptly, with optional `--disable-ack-check=true` for non-standard SCCB clones.
 - **Power-Down (`pwdn`), `reset`, and Flash LED:** Managed via standard `gpio` pins in Toit.
 
 ### 2. Data Plane — Thin Built-in VM DVP Resource (`src/resources/dvp_esp32.cc`)
@@ -76,25 +75,19 @@ Rather than wrapping Espressif's monolithic `espressif/esp32-camera` C component
 
 ## Key Technical Details & Pitfalls Addressed
 
-### 1. ESP-IDF 5.4.2 SoC Coverage
+### 1. ESP-IDF 6.1.1 SoC Coverage
 
-In Toit's bundled ESP-IDF v5.4.2 (`third_party/esp-idf/components/esp_driver_cam/CMakeLists.txt`), Espressif's new `esp_cam_ctlr` driver only builds when `CONFIG_SOC_LCDCAM_CAM_SUPPORTED`, `CONFIG_SOC_ISP_DVP_SUPPORTED`, or `CONFIG_SOC_MIPI_CSI_SUPPORTED` is enabled — which in IDF 5.4.2 is **only ESP32-P4** (`components/soc/esp32p4/include/soc/soc_caps.h`), not classic ESP32 or ESP32-S3.
-
-Therefore `src/resources/dvp_esp32.cc` uses an internal HAL with target-specific backends:
+`src/resources/dvp_esp32.cc` uses an internal HAL with target-specific backends:
 
 - **Classic ESP32 (`#if CONFIG_IDF_TARGET_ESP32` — e.g., AI-Thinker ESP32-CAM):**
-  - Uses `I2S0` in parallel LCD/camera slave mode (`conf2.lcd_en = 1`, `conf2.camera_en = 1`).
-  - Must acquire `I2S_NUM_0` through `i2s_platform_acquire_occupation(I2S_CTLR_HP, 0, "toit_dvp")` (`components/esp_driver_i2s/i2s_platform.c`) and release it on teardown so it coexists cleanly with `i2s.Bus`.
-  - **Bounce ring sizing & lazy allocation:** Classic ESP32 `I2S0` DMA cannot write directly to PSRAM and pads 8-bit parallel samples in the FIFO (`SM_0A0B_0B0C` 2× expansion or `SM_0A00_0B00` 4× expansion). At 20 MHz PCLK, an active `HREF` burst produces DMA traffic at 2×–4× the pixel byte rate, so an 8 KB ring overflows too easily under flash/ISR jitter. Allocate a **`24–32 KB`** ring of internal `MALLOC_CAP_DMA` bounce buffers **lazily in `start` and free it in `stop`** (so idle applications do not permanently lose precious internal DMA SRAM needed by Wi-Fi/SPI).
-  - **Core 0 affinity (Toit-specific):** Unlike stock ESP-IDF where Wi-Fi defaults to Core 0, Toit explicitly pins Wi-Fi and NimBLE/BT tasks to **Core 1** (`toolchains/esp32/sdkconfig.defaults`) while running the VM thread on **Core 0** at `tskIDLE_PRIORITY + 1` (`src/os_esp32.cc`). Therefore, pin the bounce-drain `dvp_task` (above `tskIDLE_PRIORITY + 1`) and the `I2S0`/`VSYNC` ISRs to **Core 0** (with `CONFIG_FREERTOS_UNICORE` fallback) so camera capture stays isolated from Wi-Fi/BLE interrupts on Core 1 during simultaneous MJPEG streaming.
+  - Uses `I2S0` in parallel LCD/camera slave mode (`conf2.lcd_en = 1`, `conf2.camera_en = 1`, `rx_fifo_mod = 0` `SM_0A0B_0B0C` with `lc_conf.check_owner = 1` overrun detection).
+  - Acquires `I2S_NUM_0` through `i2s_platform_acquire_occupation(I2S_CTLR_HP, 0, "toit_dvp")` and releases it on teardown so it coexists cleanly with `i2s.Bus`.
+  - **Bounce ring sizing & lazy allocation:** Classic ESP32 `I2S0` DMA cannot write directly to PSRAM, so a `32 KB` ring of internal `MALLOC_CAP_DMA` bounce buffers is allocated lazily in `start` and freed in `stop`.
+  - **Core 1 affinity:** Pins `dvp_worker` and the `I2S0` DMA ISR to Core 1 (`APP_CPU`) on multicore ESP32 (with `CONFIG_FREERTOS_UNICORE` fallback) to isolate it from Core 0 VM/system interrupts.
 
-- **ESP32-S3 (`#elif CONFIG_IDF_TARGET_ESP32S3`):**
-  - Uses the `LCD_CAM` camera peripheral (`SOC_LCDCAM_SUPPORTED`) paired with GDMA (`gdma_new_ahb_channel`).
-  - EDMA writes packed 8-bit DVP bytes **directly into PSRAM frame buffers with zero CPU copy**.
-  - **Cache-line alignment & `esp_cache_msync` safety:** On ESP32-S3, PSRAM GDMA buffers **must** have both their start address and allocation size aligned to the PSRAM data cache-line size (queried via `esp_cache_get_alignment(MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA, &align)` and allocated via `heap_caps_aligned_alloc`, matching `src/resources/spi_esp32.cc` and IDF's `esp_cam_ctlr_dvp`). If adjacent FreeRTOS heap metadata shared a cache line with an unaligned buffer, `esp_cache_msync(..., ESP_CACHE_MSYNC_FLAG_DIR_M2C)` would discard dirty CPU cache lines and corrupt heap headers. Additionally, call `esp_cache_msync(..., ESP_CACHE_MSYNC_FLAG_DIR_M2C)` both before initial DMA arming / after frame completion **and when releasing a frame back to DMA** (`release_frame`), ensuring dirty CPU lines cannot evict into a subsequent incoming DMA frame (and add `esp_mm` to `TOIT_COMPONENT_REQUIRES` when `CONFIG_TOIT_ENABLE_DVP` is enabled on cache-backed targets in `toolchains/idf/components/toit/CMakeLists.txt`).
-
-- **ESP32-P4 (future Phase 2+):**
-  - Can delegate directly to IDF's `esp_cam_ctlr_new_dvp`.
+- **ESP32-S3 & ESP32-P4 (`#elif defined(CONFIG_SOC_LCDCAM_CAM_SUPPORTED)`):**
+  - Drives the camera peripheral via `cam_hal`/`cam_ll` paired with GDMA (`gdma_new_ahb_channel` on S3, `gdma_new_axi_channel` on P4) with a trailing cache-aligned slack descriptor so exact-sized raw frames do not trigger `on_descr_empty` before VSYNC EOF.
+  - Writes packed 8-bit DVP bytes directly into cache-line-aligned PSRAM frame buffers (with internal DMA fallback) and calls `esp_cache_msync` on allocate, acquire, and release.
 
 ### 2. PSRAM & Classic ESP32 Rev-1 Silicon
 
@@ -230,6 +223,6 @@ main:
 ## Settled Design Decisions
 
 1. **Stdlib module name (`esp32.dvp`):** Use `import esp32.dvp` (`lib/esp32/dvp.toit`, `src/resources/dvp_esp32.cc`, `MODULE_DVP`). This accurately reflects a sensor-agnostic parallel DVP bus port (analogous to `esp32.espnow`) and avoids colliding with future MIPI-CSI support on ESP32-P4 or confusing users looking for the high-level camera package.
-2. **`Kconfig` defaults (`CONFIG_TOIT_ENABLE_DVP`):** Default `n` on the base non-SPIRAM `esp32` target (preserving tight IRAM/flash budgets on non-camera nodes) and `y` on `esp32-spiram` and `esp32s3` (plus `esp32s2`/`esp32p4` once enabled). Almost all classic ESP32 camera boards carry PSRAM with rev-1 silicon and already require the `esp32-spiram` envelope (`CONFIG_SPIRAM_CACHE_WORKAROUND=y`).
+2. **`Kconfig` defaults (`CONFIG_TOIT_ENABLE_DVP`):** Default `y` on `esp32` and `esp32s3` (so both hardware-tested classic `I2S0` and `cam_hal`/GDMA paths are exercised in CI), and `n` on `esp32p4` until physical P4 silicon verification is complete.
 3. **Package organization:** Bundle `Ov2640` (and future sensors) inside a single `esp32-cam` package with modular sub-exports (`esp32-cam.ov2640`, `esp32-cam.sccb`, `esp32-cam.sensor`). Because Toit's compiler tree-shakes unused classes and global `#[...]` tables at snapshot compile time, keeping sensors together costs zero flash bytes per unused sensor while providing single-package ergonomics (`jag pkg install esp32-cam`).
-4. **v1 hardware scope:** Target **classic ESP32 (`I2S0`) + ESP32-S3 (`LCD_CAM`/`GDMA`) + `OV2640`** first, leaving ESP32-P4 (`esp_cam_ctlr`) and `OV3660`/`OV5640` for v1.1 while keeping `SccbRegisters` ready for 16-bit register addresses.
+4. **v1 hardware scope:** Target **classic ESP32 (`I2S0`) + ESP32-S3 (`cam_hal`/`cam_ll` + GDMA) + `OV2640`** first, with ESP32-P4 AXI GDMA support ready in `dvp_esp32.cc` and `SccbRegisters` ready for 16-bit register addresses (`OV3660`/`OV5640`).

@@ -9,6 +9,11 @@ Toit `net` TCP sockets.
 Open `http://<device-ip>:8080/` in a browser or video player to view the live
 stream. Uses $Camera.capture so each JPEG frame is written directly out of the
 native DMA buffer without an extra heap copy.
+
+Security note: This example serves plain HTTP intended for trusted local LANs.
+Set $AUTH-TOKEN to a non-empty secret string (and pass an
+`Authorization: Bearer <token>` header or `/?token=<token>` query parameter)
+when exposing the stream beyond a private test network.
 */
 
 import net
@@ -19,8 +24,13 @@ PORT ::= 8080
 BOUNDARY ::= "frame"
 MAX-REQUEST-BYTES ::= 4096
 IO-TIMEOUT-MS ::= 5_000
+MAX-CONCURRENT-CLIENTS ::= 4
+
+/** Optional bearer/query token required when non-null. */
+AUTH-TOKEN/string? ::= null
 
 active-stream/bool := false
+active-clients/int := 0
 
 main:
   camera := Camera
@@ -39,9 +49,20 @@ main:
         print "MJPEG stream listening on http://$network.address:$PORT/"
         while socket := server.accept:
           client := socket
+          if active-clients >= MAX-CONCURRENT-CLIENTS:
+            catch:
+              with-timeout --ms=1_000:
+                client.out.write "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nBusy" --flush=true
+            catch: client.close
+            continue
+          active-clients++
           task::
-            catch --trace:
-              serve-client client camera
+            try:
+              catch --trace:
+                serve-client client camera
+            finally:
+              critical-do --no-respect-deadline:
+                active-clients--
       finally:
         server.close
     finally:
@@ -49,7 +70,13 @@ main:
   finally:
     camera.close
 
-read-request-path reader/any -> string?:
+class ParsedRequest_:
+  path/string ::= ?
+  authorized/bool ::= ?
+
+  constructor .path .authorized:
+
+read-request reader/any -> ParsedRequest_?:
   request-buf := ""
   with-timeout --ms=IO-TIMEOUT-MS:
     while request-buf.size < MAX-REQUEST-BYTES:
@@ -66,7 +93,30 @@ read-request-path reader/any -> string?:
   parts := first-line.split " "
   if parts.size < 2: return null
   if parts[0] != "GET": return null
-  return parts[1]
+
+  raw-target := parts[1]
+  path := raw-target
+  query := ""
+  q-idx := raw-target.index-of "?"
+  if q-idx >= 0:
+    path = raw-target[..q-idx]
+    query = raw-target[q-idx + 1..]
+
+  authorized := true
+  if AUTH-TOKEN != null:
+    authorized = check-auth_ request-buf query AUTH-TOKEN
+  return ParsedRequest_ path authorized
+
+check-auth_ request-buf/string query/string token/string -> bool:
+  if query == "token=$token" or (query.contains "token=$token&") or (query.ends-with "&token=$token"):
+    return true
+  lines := request-buf.split "\n"
+  lines.do: | line/string |
+    trimmed := line.trim
+    if trimmed.size > 14 and trimmed[..14].to-ascii-lower == "authorization:":
+      value := trimmed[14..].trim
+      if value == "Bearer $token": return true
+  return false
 
 serve-client socket/any camera/Camera -> none:
   claimed-stream := false
@@ -74,9 +124,15 @@ serve-client socket/any camera/Camera -> none:
     socket.no-delay = true
     socket.keep-alive = true
 
-    path := read-request-path socket.in
+    req := read-request socket.in
     out := socket.out
-    if not path or path != "/":
+    if not req:
+      return
+    if not req.authorized:
+      with-timeout --ms=IO-TIMEOUT-MS:
+        out.write "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized" --flush=true
+      return
+    if req.path != "/":
       with-timeout --ms=IO-TIMEOUT-MS:
         out.write "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found" --flush=true
       return
@@ -97,8 +153,9 @@ serve-client socket/any camera/Camera -> none:
 
     frames := 0
     window-start := Time.monotonic-us
+    capture-timeout := Duration --ms=IO-TIMEOUT-MS
     while true:
-      camera.capture: | frame/Frame |
+      camera.capture --timeout=capture-timeout: | frame/Frame |
         with-timeout --ms=IO-TIMEOUT-MS:
           out.write "--$BOUNDARY\r\nContent-Type: image/jpeg\r\nContent-Length: $frame.bytes.size\r\n\r\n"
           out.write frame.bytes
@@ -115,4 +172,4 @@ serve-client socket/any camera/Camera -> none:
     critical-do --no-respect-deadline:
       if claimed-stream:
         active-stream = false
-      socket.close
+      catch: socket.close

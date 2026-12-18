@@ -14,6 +14,37 @@ import .pins
 import .sensor
 
 /**
+Low-level frame capture port abstraction implemented by the default
+  `esp32.dvp.Port` adapter and mockable in host tests.
+*/
+interface CapturePort:
+  start -> none
+  stop -> none
+  read-frame [block] -> any
+  dropped-frames -> int
+  close -> none
+
+class DvpCapturePort_ implements CapturePort:
+  port_/dvp.Port ::= ?
+
+  constructor .port_:
+
+  start -> none:
+    port_.start
+
+  stop -> none:
+    port_.stop
+
+  read-frame [block] -> any:
+    return port_.read-frame block
+
+  dropped-frames -> int:
+    return port_.dropped-frames
+
+  close -> none:
+    port_.close
+
+/**
 An immutable captured camera frame delivered by $Camera.capture.
 
 When leased inside $Camera.capture, $bytes points directly into the underlying
@@ -38,6 +69,9 @@ SCCB initialization via `i2c.Bus`, $Sensor configuration, and DMA frame
 capture via $dvp.Port.
 */
 class Camera:
+  /** Default bounded wait applied by $capture and $take-picture. */
+  static DEFAULT-CAPTURE-TIMEOUT ::= Duration --s=5
+
   pins_/PinConfig ::= ?
   frame-size_/FrameSize := ?
   format_/int := ?
@@ -45,6 +79,7 @@ class Camera:
   buffer-count_/int := ?
   custom-buffer-size_/int? := null
   grab-latest_/bool := ?
+  port-factory_/Lambda? ::= ?
 
   capture-mutex_/monitor.Mutex ::= monitor.Mutex
   state-mutex_/monitor.Mutex ::= monitor.Mutex
@@ -58,9 +93,10 @@ class Camera:
   owns-i2c_/bool := false
   i2c-device_/i2c.Device? := null
   sensor_/Sensor? := null
-  dvp_/dvp.Port? := null
+  dvp_/CapturePort? := null
 
   running_/bool := false
+  explicit-start_/bool := false
   needs-warmup_/bool := true
   closed_/bool := false
 
@@ -71,6 +107,13 @@ class Camera:
   Throws `"INVALID_ARGUMENT"` for out-of-range settings before reserving any
     GPIO, PWM, or DVP hardware resources. Registers a VM finalizer so $close is
     invoked automatically if the instance is garbage collected.
+
+  I2C ACK checking is enabled by default so disconnected or unpowered sensors
+    fail promptly; pass `--disable-ack-check=true` only for SCCB clones that
+    omit I2C ACKs.
+
+  Pass $port-factory (returning a $CapturePort for `(buffer-size, buffer-count,
+    format, grab-latest)`) to inject a custom or mock capture port in tests.
   */
   constructor
       --pins/PinConfig
@@ -81,10 +124,14 @@ class Camera:
       --buffer-size/int?=null
       --xclk-frequency/int=20_000_000
       --grab-latest/bool=true
+      --disable-ack-check/bool=false
+      --allow-psram-pins/bool=false
       --i2c-bus/i2c.Bus?=null
-      --sensor/Sensor?=null:
+      --sensor/Sensor?=null
+      --port-factory/Lambda?=null:
     pins_ = pins
-    pins.validate-for-architecture system.architecture
+    port-factory_ = port-factory
+    pins.validate-for-architecture system.architecture --allow-psram-pins=allow-psram-pins
     if not (1 <= xclk-frequency <= 40_000_000): throw "INVALID_ARGUMENT"
     validate-params_ frame-size format jpeg-quality buffer-count buffer-size
     if sensor == null:
@@ -100,22 +147,19 @@ class Camera:
     initialized := false
     try:
       if pins.pwdn != null:
-        pwdn-pin_ = gpio.Pin pins.pwdn --output
-        pwdn-pin_.set 1
+        pwdn-pin_ = gpio.Pin pins.pwdn --output --value=1
         sleep --ms=10
         pwdn-pin_.set 0
         sleep --ms=10
 
       if pins.reset != null:
-        reset-pin_ = gpio.Pin pins.reset --output
-        reset-pin_.set 0
+        reset-pin_ = gpio.Pin pins.reset --output --value=0
         sleep --ms=10
         reset-pin_.set 1
         sleep --ms=10
 
       if pins.flash-led != null:
-        flash-pin_ = gpio.Pin pins.flash-led --output
-        flash-pin_.set 0
+        flash-pin_ = gpio.Pin pins.flash-led --output --value=0
 
       if pins.xclk != null:
         xclk-pwm_ = pwm.Pwm --frequency=xclk-frequency
@@ -132,7 +176,7 @@ class Camera:
         else:
           i2c-bus_ = i2c.Bus --sda=pins.siod --scl=pins.sioc --frequency=100_000
           owns-i2c_ = true
-        i2c-device_ = i2c-bus_.device Ov2640.I2C-ADDRESS --disable-ack-check=true
+        i2c-device_ = i2c-bus_.device Ov2640.I2C-ADDRESS --disable-ack-check=disable-ack-check
         sensor_ = Ov2640 i2c-device_
 
       sensor_.init
@@ -174,9 +218,11 @@ class Camera:
       jpeg-quality/int
       buffer-count/int
       buffer-size/int?
-      grab-latest/bool -> dvp.Port:
+      grab-latest/bool -> CapturePort:
     effective-size := buffer-size or (frame-size.default-buffer-size format --jpeg-quality=jpeg-quality)
-    return dvp.Port
+    if port-factory_ != null:
+      return (port-factory_.call effective-size buffer-count format grab-latest) as CapturePort
+    return DvpCapturePort_ (dvp.Port
         --data=pins_.data
         --pclk=pins_.pclk
         --vsync=pins_.vsync
@@ -189,7 +235,7 @@ class Camera:
         --vsync-invert=sensor_.vsync-invert
         --href-invert=sensor_.href-invert
         --byte-swap=(sensor_.byte-swap format)
-        --byte-stride=(sensor_.byte-stride format)
+        --byte-stride=(sensor_.byte-stride format))
 
   /** Underlying $Sensor driver instance. */
   sensor -> Sensor:
@@ -204,15 +250,43 @@ class Camera:
   format -> int:
     return format_
 
+  /** Current configured JPEG quantization factor (`0..63`). */
+  jpeg-quality -> int:
+    return jpeg-quality_
+
   /** Cumulative dropped frames reported by the underlying DVP engine. */
   dropped-frames -> int:
     if closed_: throw "CLOSED"
     if not dvp_: return 0
     return dvp_.dropped-frames
 
+  /**
+  Updates the JPEG quantization factor (`0..63`, lower is higher quality).
+
+  If the current format is `PIXEL-FORMAT-JPEG` without a custom `--buffer-size`
+    and the new quality requires a larger default DMA buffer, this automatically
+    reconfigures the capture port so larger JPEG frames do not overflow.
+  */
+  set-jpeg-quality quality/int -> none:
+    if identical capture-task_ Task.current: throw "INVALID_STATE"
+    if closed_: throw "CLOSED"
+    if not (0 <= quality <= 63): throw "INVALID_ARGUMENT"
+    if format_ == PIXEL-FORMAT-JPEG and custom-buffer-size_ == null:
+      current-size := frame-size_.default-buffer-size format_ --jpeg-quality=jpeg-quality_
+      needed-size := frame-size_.default-buffer-size format_ --jpeg-quality=quality
+      if needed-size > current-size:
+        reconfigure --jpeg-quality=quality
+        return
+    capture-mutex_.do:
+      if closed_: throw "CLOSED"
+      sensor_.set-jpeg-quality quality
+      jpeg-quality_ = quality
+
   /** Starts DVP frame acquisition. */
   start -> none:
     state-mutex_.do:
+      if closed_: throw "CLOSED"
+      explicit-start_ = true
       start-locked_
 
   start-locked_ -> none:
@@ -227,6 +301,8 @@ class Camera:
   /** Stops DVP frame acquisition and frees transient internal DMA buffers. */
   stop -> none:
     state-mutex_.do:
+      if closed_: throw "CLOSED"
+      explicit-start_ = false
       stop-locked_
 
   stop-locked_ -> none:
@@ -242,23 +318,29 @@ class Camera:
 
   Callers must NOT escape `frame` or `frame.bytes` beyond the dynamic extent of
     $block; `frame.bytes` is neutered to length `0` when $block exits.
+  By default, bounds the capture wait to $DEFAULT-CAPTURE-TIMEOUT (`5 s`) so
+    misconfigured boards fail with `"DEADLINE_EXCEEDED"` instead of hanging;
+    pass `--timeout=null` for an unbounded wait.
   Throws `"INVALID_STATE"` if $start has not been called, if invoked
     re-entrantly from within an active $capture block, or if $stop interrupts
     the wait; throws `"CLOSED"` if $close has been called.
   */
-  capture [block] -> any:
-    if capture-task_ == Task.current: throw "INVALID_STATE"
+  capture --timeout/Duration?=DEFAULT-CAPTURE-TIMEOUT [block] -> any:
+    if identical capture-task_ Task.current: throw "INVALID_STATE"
     capture-mutex_.do:
       if closed_: throw "CLOSED"
       capture-task_ = Task.current
       try:
+        if timeout != null:
+          return with-timeout timeout:
+            capture-locked_ block
         return capture-locked_ block
       finally:
         capture-task_ = null
     unreachable
 
   capture-locked_ [block] -> any:
-    port/dvp.Port? := null
+    port/CapturePort? := null
     warmup := 0
     state-mutex_.do:
       if closed_: throw "CLOSED"
@@ -270,7 +352,7 @@ class Camera:
       warmup.repeat:
         port.read-frame: | _ _ | null
       state-mutex_.do:
-        if not closed_ and port == dvp_:
+        if not closed_ and (identical port dvp_):
           needs-warmup_ = false
     return port.read-frame: | bytes timestamp-us |
       block.call (Frame bytes frame-size_.width frame-size_.height format_ timestamp-us)
@@ -281,27 +363,33 @@ class Camera:
 
   If streaming is already started, copies the next frame from the live stream.
     If stopped, transiently starts DVP, discards sensor warm-up frames, copies
-    the frame, and stops DVP again so internal DMA RAM is released while idle.
+    the frame, and stops DVP again (unless another task explicitly called $start
+    in the meantime) so internal DMA RAM is released while idle.
+  By default, bounds the capture wait to $DEFAULT-CAPTURE-TIMEOUT (`5 s`); pass
+    `--timeout=null` for an unbounded wait.
   */
-  take-picture -> ByteArray:
-    if capture-task_ == Task.current: throw "INVALID_STATE"
+  take-picture --timeout/Duration?=DEFAULT-CAPTURE-TIMEOUT -> ByteArray:
+    if identical capture-task_ Task.current: throw "INVALID_STATE"
     capture-mutex_.do:
       if closed_: throw "CLOSED"
-      transient := false
+      started-transiently := false
       state-mutex_.do:
         if closed_: throw "CLOSED"
         if not running_:
           start-locked_
-          transient = true
+          started-transiently = true
       capture-task_ = Task.current
       try:
+        if timeout != null:
+          return with-timeout timeout:
+            capture-locked_: | frame/Frame | frame.bytes.copy
         return capture-locked_: | frame/Frame | frame.bytes.copy
       finally:
         capture-task_ = null
-        if transient:
+        if started-transiently:
           critical-do --no-respect-deadline:
             state-mutex_.do:
-              if not closed_:
+              if not closed_ and not explicit-start_:
                 stop-locked_
     unreachable
 
@@ -318,20 +406,27 @@ class Camera:
       --buffer-size/int?=null
       --buffer-count/int=buffer-count_
       --grab-latest/bool=grab-latest_ -> none:
-    if capture-task_ == Task.current: throw "INVALID_STATE"
+    if identical capture-task_ Task.current: throw "INVALID_STATE"
     if closed_: throw "CLOSED"
     validate-params_ frame-size format jpeg-quality buffer-count buffer-size
     if sensor_ == null or sensor_ is Ov2640:
       Ov2640.validate-config --frame-size=frame-size --format=format --jpeg-quality=jpeg-quality
 
-    next-custom-buffer-size/int? := null
-    if buffer-size != null:
-      next-custom-buffer-size = buffer-size
-    else if format == format_ and (same-frame-size_ frame-size frame-size_):
-      next-custom-buffer-size = custom-buffer-size_
-
     capture-mutex_.do:
       if closed_: throw "CLOSED"
+      prev-frame-size := frame-size_
+      prev-format := format_
+      prev-jpeg-quality := jpeg-quality_
+      prev-buffer-count := buffer-count_
+      prev-custom-buffer-size := custom-buffer-size_
+      prev-grab-latest := grab-latest_
+
+      next-custom-buffer-size/int? := null
+      if buffer-size != null:
+        next-custom-buffer-size = buffer-size
+      else if format == prev-format and (same-frame-size_ frame-size prev-frame-size):
+        next-custom-buffer-size = prev-custom-buffer-size
+
       was-running := false
       state-mutex_.do:
         if closed_: throw "CLOSED"
@@ -341,7 +436,7 @@ class Camera:
           dvp_.close
           dvp_ = null
 
-      new-port/dvp.Port? := null
+      new-port/CapturePort? := null
       succeeded := false
       try:
         sensor_.configure --frame-size=frame-size --format=format --jpeg-quality=jpeg-quality
@@ -353,33 +448,39 @@ class Camera:
             new-port = null
             throw "CLOSED"
           dvp_ = new-port
+          needs-warmup_ = true
+          if was-running:
+            start-locked_
           frame-size_ = frame-size
           format_ = format
           jpeg-quality_ = jpeg-quality
           buffer-count_ = buffer-count
           custom-buffer-size_ = next-custom-buffer-size
           grab-latest_ = grab-latest
-          needs-warmup_ = true
-          if was-running:
-            start-locked_
           succeeded = true
       finally:
         critical-do --no-respect-deadline:
           if closed_:
-            if new-port and new-port != dvp_:
+            if new-port and not (identical new-port dvp_):
               catch: new-port.close
           else if not succeeded:
             state-mutex_.do:
               if not closed_:
-                if new-port and new-port != dvp_:
+                if new-port and not (identical new-port dvp_):
                   catch: new-port.close
                 if dvp_:
                   catch: dvp_.close
                   dvp_ = null
                 running_ = false
+                frame-size_ = prev-frame-size
+                format_ = prev-format
+                jpeg-quality_ = prev-jpeg-quality
+                buffer-count_ = prev-buffer-count
+                custom-buffer-size_ = prev-custom-buffer-size
+                grab-latest_ = prev-grab-latest
                 catch:
-                  sensor_.configure --frame-size=frame-size_ --format=format_ --jpeg-quality=jpeg-quality_
-                  rollback-port := create-dvp-port_ frame-size_ format_ jpeg-quality_ buffer-count_ custom-buffer-size_ grab-latest_
+                  sensor_.configure --frame-size=prev-frame-size --format=prev-format --jpeg-quality=prev-jpeg-quality
+                  rollback-port := create-dvp-port_ prev-frame-size prev-format prev-jpeg-quality prev-buffer-count prev-custom-buffer-size prev-grab-latest
                   if closed_:
                     catch: rollback-port.close
                   else:
@@ -393,35 +494,44 @@ class Camera:
     if not flash-pin_: throw "UNSUPPORTED"
     flash-pin_.set (enable ? 1 : 0)
 
-  /** Closes the camera and releases all owned GPIOs, PWM channels, I2C, and DVP. */
+  /**
+  Closes the camera, powers down the sensor, and releases all owned GPIOs,
+    PWM channels, I2C, and DVP.
+  */
   close -> none:
     if closed_: return
     critical-do --no-respect-deadline:
       if closed_: return
       closed_ = true
       running_ = false
+      explicit-start_ = false
       remove-finalizer this
       if dvp_:
-        dvp_.close
+        catch: dvp_.close
         dvp_ = null
+      if pwdn-pin_:
+        catch: pwdn-pin_.set 1
+      else if sensor_:
+        catch: sensor_.power-down
       if i2c-device_:
-        i2c-device_.close
+        catch: i2c-device_.close
         i2c-device_ = null
       if i2c-bus_ and owns-i2c_:
-        i2c-bus_.close
+        catch: i2c-bus_.close
         i2c-bus_ = null
       if xclk-channel_:
-        xclk-channel_.close
+        catch: xclk-channel_.close
         xclk-channel_ = null
       if xclk-pwm_:
-        xclk-pwm_.close
+        catch: xclk-pwm_.close
         xclk-pwm_ = null
       if flash-pin_:
-        flash-pin_.close
+        catch: flash-pin_.set 0
+        catch: flash-pin_.close
         flash-pin_ = null
       if reset-pin_:
-        reset-pin_.close
+        catch: reset-pin_.close
         reset-pin_ = null
       if pwdn-pin_:
-        pwdn-pin_.close
+        catch: pwdn-pin_.close
         pwdn-pin_ = null

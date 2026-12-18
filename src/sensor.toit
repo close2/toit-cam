@@ -100,6 +100,12 @@ interface Sensor:
   /** Number of initial frames to discard after starting capture or reconfiguring. */
   warmup-frames -> int
 
+  /**
+  Sets the sensor's JPEG quantization factor (`0..63`, lower is higher quality).
+
+  When controlling a sensor through `Camera`, prefer `Camera.set-jpeg-quality` so
+    the underlying DMA frame buffer size is adjusted automatically if needed.
+  */
   set-jpeg-quality quality/int -> none
   set-vertical-flip enable/bool -> none
   set-horizontal-mirror enable/bool -> none
@@ -110,3 +116,5 @@ interface Sensor:
   set-auto-exposure enable/bool -> none
   set-auto-gain enable/bool -> none
   set-auto-white-balance enable/bool -> none
+  /** Places the sensor into low-power standby when closing the camera. */
+  power-down -> none

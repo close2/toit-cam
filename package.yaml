@@ -2,4 +2,4 @@ name: esp32-cam
 description: Idiomatic ESP32 and ESP32-S3 parallel DVP camera driver for Toit.
 license: MIT
 environment:
-  sdk: ^2.0.0-alpha.190
+  sdk: ^2.0.1-pre.80

@@ -23,7 +23,7 @@ class SccbRegisters extends serial.Registers:
   mutex_/monitor.Mutex ::= monitor.Mutex
 
   /**
-  Constructs an SCCB register accessor for $device_.
+  Constructs an SCCB register accessor for $device.
 
   By default (`--reg-addr-width=1`), banked register access is enabled via
     $bank-register (`0xFF`). Passing `--no-banked` disables bank caching and

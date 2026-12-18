@@ -87,31 +87,34 @@ class PinConfig:
     $system.ARCHITECTURE-ESP32 or $system.ARCHITECTURE-ESP32S3).
 
   Throws `"PERMISSION_DENIED"` when a mapped GPIO touches SPI flash pins
-    (`6..11` on ESP32, `26..32` on ESP32-S3), and `"INVALID_ARGUMENT"` for
-    non-existent pins or output roles assigned to input-only GPIOs (`34..39` on
-    ESP32).
+    (`6..11` on ESP32, `26..32` on ESP32-S3) or, unless $allow-psram-pins is
+    true, PSRAM pins (`16..17` on ESP32, octal PSRAM `33..37` on ESP32-S3).
+  Throws `"INVALID_ARGUMENT"` for non-existent pins or output roles assigned to
+    input-only GPIOs (`34..39` on ESP32).
   */
-  validate-for-architecture arch/string? -> none:
-    data_.do: | pin | check-arch-pin_ (pin as int) arch --output=false
-    check-arch-pin_ pclk arch --output=false
-    check-arch-pin_ vsync arch --output=false
-    check-arch-pin_ href arch --output=false
-    if xclk != null: check-arch-pin_ xclk arch --output=true
-    check-arch-pin_ siod arch --output=true
-    check-arch-pin_ sioc arch --output=true
-    if pwdn != null: check-arch-pin_ pwdn arch --output=true
-    if reset != null: check-arch-pin_ reset arch --output=true
-    if flash-led != null: check-arch-pin_ flash-led arch --output=true
+  validate-for-architecture arch/string --allow-psram-pins/bool=false -> none:
+    data_.do: | pin | check-arch-pin_ (pin as int) arch --output=false --allow-psram-pins=allow-psram-pins
+    check-arch-pin_ pclk arch --output=false --allow-psram-pins=allow-psram-pins
+    check-arch-pin_ vsync arch --output=false --allow-psram-pins=allow-psram-pins
+    check-arch-pin_ href arch --output=false --allow-psram-pins=allow-psram-pins
+    if xclk != null: check-arch-pin_ xclk arch --output=true --allow-psram-pins=allow-psram-pins
+    check-arch-pin_ siod arch --output=true --allow-psram-pins=allow-psram-pins
+    check-arch-pin_ sioc arch --output=true --allow-psram-pins=allow-psram-pins
+    if pwdn != null: check-arch-pin_ pwdn arch --output=true --allow-psram-pins=allow-psram-pins
+    if reset != null: check-arch-pin_ reset arch --output=true --allow-psram-pins=allow-psram-pins
+    if flash-led != null: check-arch-pin_ flash-led arch --output=true --allow-psram-pins=allow-psram-pins
 
-  static check-arch-pin_ pin/int arch/string? --output/bool -> none:
+  static check-arch-pin_ pin/int arch/string --output/bool --allow-psram-pins/bool -> none:
     if arch == system.ARCHITECTURE-ESP32:
       if 6 <= pin <= 11: throw "PERMISSION_DENIED"
+      if not allow-psram-pins and (16 <= pin <= 17): throw "PERMISSION_DENIED"
       if pin > 39 or pin == 20 or pin == 24 or (28 <= pin <= 31):
         throw "INVALID_ARGUMENT"
       if output and (34 <= pin <= 39):
         throw "INVALID_ARGUMENT"
     else if arch == system.ARCHITECTURE-ESP32S3:
       if 26 <= pin <= 32: throw "PERMISSION_DENIED"
+      if not allow-psram-pins and (33 <= pin <= 37): throw "PERMISSION_DENIED"
       if 22 <= pin <= 25:
         throw "INVALID_ARGUMENT"
 

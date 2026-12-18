@@ -2,6 +2,7 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+import io
 import monitor
 import serial
 import system
@@ -86,14 +87,18 @@ class Ov2640 implements Sensor:
       throw "INVALID_ARGUMENT"
     if not (0 <= jpeg-quality <= 63):
       throw "INVALID_ARGUMENT"
-    if not (0 <= frame-size.aspect-ratio < OV2640-RATIO-TABLE.size):
+    if not (0 <= frame-size.aspect-ratio < OV2640-RATIO-COUNT):
       throw "INVALID_ARGUMENT"
-    ratio := OV2640-RATIO-TABLE[frame-size.aspect-ratio]
+    base := frame-size.aspect-ratio * 8
+    offset-x := io.BIG-ENDIAN.uint16 OV2640-RATIO-TABLE base
+    offset-y := io.BIG-ENDIAN.uint16 OV2640-RATIO-TABLE (base + 2)
+    max-x := io.BIG-ENDIAN.uint16 OV2640-RATIO-TABLE (base + 4)
+    max-y := io.BIG-ENDIAN.uint16 OV2640-RATIO-TABLE (base + 6)
     if (frame-size.width & 3) != 0 or (frame-size.height & 3) != 0:
       throw "INVALID_ARGUMENT"
-    if frame-size.width > ratio[2] or frame-size.height > ratio[3]:
+    if frame-size.width > max-x or frame-size.height > max-y:
       throw "INVALID_ARGUMENT"
-    return ratio
+    return [offset-x, offset-y, max-x, max-y]
 
   init -> none:
     sensor-mutex_.do:
@@ -189,7 +194,7 @@ class Ov2640 implements Sensor:
     else if mode == MODE-SVGA_:
       mode-regs = OV2640-SETTINGS-TO-SVGA
 
-    regs_.write-u8 OV2640-DSP-R-BYPASS OV2640-DSP-R-BYPASS-BYPAS --bank=OV2640-BANK-DSP
+    regs_.write-u8 OV2640-DSP-R-BYPASS OV2640-DSP-R-BYPASS-BYPASS --bank=OV2640-BANK-DSP
 
     regs_.write-reg-value-pairs mode-regs
 
@@ -304,3 +309,8 @@ class Ov2640 implements Sensor:
   set-auto-white-balance enable/bool -> none:
     sensor-mutex_.do:
       regs_.update-u8 OV2640-DSP-CTRL1 --mask=0x08 --value=(enable ? 0x08 : 0) --bank=OV2640-BANK-DSP
+
+  /** Places the sensor into software standby mode (`COM2` bit 4). */
+  power-down -> none:
+    sensor-mutex_.do:
+      regs_.update-u8 OV2640-COM2 --mask=OV2640-COM2-STANDBY --value=OV2640-COM2-STANDBY --bank=OV2640-BANK-SENSOR

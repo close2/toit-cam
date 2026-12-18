@@ -22,8 +22,9 @@ jag pkg install github.com/close2/toit-cam
 ## Architecture
 
 - **Data plane (`esp32.dvp` in Toit VM):** Handles `I2S0` (classic ESP32) or
-  `LCD_CAM` + GDMA (ESP32-S3), `VSYNC` framing, optional byte swap / byte stride,
-  JPEG `SOI`/`EOI` validation, and zero-copy external `ByteArray` leasing.
+  `cam_hal`/`cam_ll` + GDMA (ESP32-S3 / ESP32-P4), `VSYNC` framing, optional
+  byte swap / byte stride, JPEG `SOI`/`EOI` validation, and zero-copy external
+  `ByteArray` leasing.
 - **Control & clock plane (`esp32-cam`, pure Toit):**
   - `src/pins.toit` — `PinConfig` validation + board presets (`AI-THINKER`,
     `WROVER-KIT`, `ESP-EYE`, `M5STACK-PSRAM`, `M5STACK-WIDE`, `XIAO-ESP32S3`,
@@ -78,11 +79,11 @@ main:
       --grab-latest=true
   camera.start
   try:
-    while true:
+    10.repeat:
       camera.capture: | frame/Frame |
         // `frame.bytes` is leased directly from the DMA slot and neutered
         // to length 0 when this block returns. Copy if retaining beyond the block.
-        stream.write frame.bytes
+        print "Frame $(frame.width)x$frame.height: $frame.bytes.size bytes at $frame.timestamp-us us"
   finally:
     camera.close
 ```

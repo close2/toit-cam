@@ -47,7 +47,13 @@ main:
       server := network.tcp-listen PORT
       try:
         print "MJPEG stream listening on http://$network.address:$PORT/"
-        while socket := server.accept:
+        // WORKAROUND(toitlang/toit#3451): `accept` may return null on a spurious
+        // wake-up (empty backlog), so null does not mean the listener was closed:
+        // keep waiting. Once #3451 is in your SDK, revert to
+        // `while socket := server.accept:` (see close2/toit-pending-changes).
+        while true:
+          socket := server.accept
+          if not socket: continue
           client := socket
           if active-clients >= MAX-CONCURRENT-CLIENTS:
             catch:
